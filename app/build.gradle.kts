@@ -7,11 +7,11 @@ plugins {
 }
 
 android {
-  namespace = "com.goldcd.perfectplayer"
+  namespace = "com.goldcd.audiobookdrive"
   compileSdk = 36
 
   defaultConfig {
-    applicationId = "com.goldcd.perfectplayer"
+    applicationId = "com.goldcd.audiobookdrive"
     minSdk = 26
     targetSdk = 36
     versionCode = 1
