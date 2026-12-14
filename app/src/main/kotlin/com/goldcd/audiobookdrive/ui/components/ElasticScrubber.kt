@@ -63,7 +63,8 @@ import kotlin.math.pow
 fun ElasticScrubber(
     positionMs: Long,
     durationMs: Long,
-    chapters: List<ChapterInfo>,
+    chapters: List<ChapterInfo> = emptyList(),
+    baseOffsetMs: Long = 0L,
     onScrubPreview: ((Long) -> Unit)? = null,
     onScrubCommit: (Long) -> Unit,
     modifier: Modifier = Modifier
@@ -75,11 +76,13 @@ fun ElasticScrubber(
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubOriginMs by remember { mutableLongStateOf(0L) }
     var scrubCurrentMs by remember { mutableLongStateOf(0L) }
+    var lockedDurationMs by remember { mutableLongStateOf(safeDuration) }
     var currentSpeedRatio by remember { mutableFloatStateOf(1.0f) }
     var fingerOffset by remember { mutableStateOf(Offset.Zero) }
 
     val latestPositionMs by rememberUpdatedState(positionMs)
     val latestDurationMs by rememberUpdatedState(safeDuration)
+    val latestBaseOffsetMs by rememberUpdatedState(baseOffsetMs)
     val latestOnCommit by rememberUpdatedState(onScrubCommit)
     val latestOnPreview by rememberUpdatedState(onScrubPreview)
 
@@ -90,8 +93,9 @@ fun ElasticScrubber(
     val trackTouchBoxHeight = 52.dp
     val trackCenterYPx = with(density) { (trackTouchBoxHeight / 2).toPx() }
 
+    val activeDuration = if (isScrubbing) lockedDurationMs.coerceAtLeast(1L) else safeDuration
     val displayedMs = if (isScrubbing) scrubCurrentMs else positionMs.coerceIn(0L, safeDuration)
-    val fraction = (displayedMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+    val fraction = (displayedMs.toFloat() / activeDuration.toFloat()).coerceIn(0f, 1f)
 
     val primaryColor = MaterialTheme.colorScheme.primary
     val secondaryColor = MaterialTheme.colorScheme.secondary
@@ -167,6 +171,8 @@ fun ElasticScrubber(
 
                         val usableWidth = (widthPx - 2f * thumbPaddingPx).coerceAtLeast(1f)
                         val dur = latestDurationMs
+                        val lockedBaseOffset = latestBaseOffsetMs
+                        lockedDurationMs = dur
 
                         // Initial touch on the track snaps directly to touched X; then subsequent movement
                         // integrates dx * elasticRatio(|Δy|) so moving off-track transitions seamlessly!
@@ -179,7 +185,7 @@ fun ElasticScrubber(
                         currentSpeedRatio = 1.0f
                         fingerOffset = down.position
                         isScrubbing = true
-                        latestOnPreview?.invoke(scrubCurrentMs)
+                        latestOnPreview?.invoke(lockedBaseOffset + scrubCurrentMs)
 
                         var activePointerId = down.id
                         while (true) {
@@ -211,10 +217,10 @@ fun ElasticScrubber(
                             val deltaMs = deltaFraction.toDouble() * dur.toDouble() * ratio.toDouble()
                             preciseScrubMs = (preciseScrubMs + deltaMs).coerceIn(0.0, dur.toDouble())
                             scrubCurrentMs = preciseScrubMs.toLong()
-                            latestOnPreview?.invoke(scrubCurrentMs)
+                            latestOnPreview?.invoke(lockedBaseOffset + scrubCurrentMs)
                         }
 
-                        val committed = scrubCurrentMs
+                        val committed = lockedBaseOffset + scrubCurrentMs
                         isScrubbing = false
                         latestOnCommit(committed)
                     }

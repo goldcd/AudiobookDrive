@@ -21,12 +21,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.size.Size
 import com.goldcd.audiobookdrive.model.AudiobookEntry
 import java.io.File
 import kotlin.math.abs
@@ -58,8 +61,21 @@ fun BookCoverArtwork(
         contentAlignment = Alignment.Center
     ) {
         if (coverFile != null && coverFile.exists()) {
+            val context = LocalContext.current
+            val request = remember(coverFile.absolutePath, coverFile.length(), compact) {
+                ImageRequest.Builder(context)
+                    .data(coverFile)
+                    .memoryCacheKey("${coverFile.name}_${coverFile.length()}_${compact}")
+                    .crossfade(true)
+                    .apply {
+                        if (!compact) {
+                            size(Size.ORIGINAL)
+                        }
+                    }
+                    .build()
+            }
             AsyncImage(
-                model = coverFile,
+                model = request,
                 contentDescription = "${book.title} cover",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

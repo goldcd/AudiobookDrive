@@ -134,6 +134,9 @@ class LibraryRepository(
             }
         }
 
+        // Ensure all locally downloaded .m4b files have full-resolution cover artwork extracted
+        upgradeDownloadedBookCovers()
+
         // If already configured for Demo mode, ensure demo cloud files exist; if Drive mode, trigger background refresh
         when (_playerState.value.settings.sourceMode) {
             LibrarySourceMode.DEMO_LIBRARY -> {
@@ -150,21 +153,33 @@ class LibraryRepository(
         }
     }
 
+    private fun safeFileStem(bookId: String): String =
+        bookId.replace(Regex("[^A-Za-z0-9._-]"), "_")
+
     private fun localAudioFileFor(bookId: String): File {
-        val safeName = bookId.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        return File(audiobooksDir, "$safeName.m4b")
+        return File(audiobooksDir, "${safeFileStem(bookId)}.m4b")
     }
 
+    private fun fullCoverFileFor(bookId: String): File =
+        File(coversDir, "${safeFileStem(bookId)}_full.jpg")
+
+    private fun thumbCoverFileFor(bookId: String): File =
+        File(coversDir, "${safeFileStem(bookId)}_thumb.jpg")
+
     fun getCoverFile(book: AudiobookEntry): File? {
-        val name = book.coverCacheFileName ?: "${book.id.replace(Regex("[^A-Za-z0-9._-]"), "_")}.jpg"
-        val file = File(coversDir, name)
-        if (file.exists() && file.length() > 0) return file
-        // Reconstruct from synced Base64 thumbnail if present on a newly synced second device!
+        // 1. Prefer untouched full-resolution embedded M4B cover artwork whenever available
+        val fullFile = fullCoverFileFor(book.id)
+        if (fullFile.exists() && fullFile.length() > 0L) return fullFile
+
+        // 2. Fall back to compact synced catalog thumbnail only for remote-only books
+        val thumbFile = thumbCoverFileFor(book.id)
+        if (thumbFile.exists() && thumbFile.length() > 0L) return thumbFile
+
         if (!book.coverBase64Thumb.isNullOrBlank()) {
             runCatching {
                 val bytes = Base64.decode(book.coverBase64Thumb, Base64.DEFAULT)
-                file.writeBytes(bytes)
-                return file
+                thumbFile.writeBytes(bytes)
+                return thumbFile
             }
         }
         return null
@@ -174,18 +189,45 @@ class LibraryRepository(
         val localFile = localAudioFileFor(entry.id)
         val exists = localFile.exists() && localFile.length() > 0L
         if (!entry.coverBase64Thumb.isNullOrBlank()) {
-            val coverName = entry.coverCacheFileName ?: "${entry.id.replace(Regex("[^A-Za-z0-9._-]"), "_")}.jpg"
-            val coverFile = File(coversDir, coverName)
-            if (!coverFile.exists()) {
+            val thumbFile = thumbCoverFileFor(entry.id)
+            if (!thumbFile.exists()) {
                 runCatching {
-                    coverFile.writeBytes(Base64.decode(entry.coverBase64Thumb, Base64.DEFAULT))
+                    thumbFile.writeBytes(Base64.decode(entry.coverBase64Thumb, Base64.DEFAULT))
                 }
             }
         }
+        val activeCoverName = when {
+            fullCoverFileFor(entry.id).exists() -> fullCoverFileFor(entry.id).name
+            thumbCoverFileFor(entry.id).exists() -> thumbCoverFileFor(entry.id).name
+            else -> entry.coverCacheFileName
+        }
         return entry.copy(
+            coverCacheFileName = activeCoverName,
             isDownloaded = exists,
             localFilePath = if (exists) localFile.absolutePath else null
         )
+    }
+
+    private suspend fun upgradeDownloadedBookCovers() {
+        val snapshot = _books.value
+        for (book in snapshot) {
+            val localPath = book.localFilePath ?: continue
+            val localFile = File(localPath)
+            val fullCover = fullCoverFileFor(book.id)
+            if (localFile.exists() && (!fullCover.exists() || fullCover.length() == 0L)) {
+                runCatching {
+                    val parsed = M4bMetadataParser.parse(FileByteRangeSource(localFile), book.fileName)
+                    val (coverName, _) = cacheCoverArt(book.id, parsed.coverBytes)
+                    if (coverName != null) {
+                        _books.update { list ->
+                            list.map {
+                                if (it.id == book.id) it.copy(coverCacheFileName = coverName) else it
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fun getLocalStorageUsedBytes(): Long {
@@ -584,8 +626,9 @@ class LibraryRepository(
                         src.copyTo(destFile, overwrite = true)
                     }
 
-                    // Re-verify full local metadata once downloaded if it wasn't loaded earlier
-                    val updatedBook = if (!book.isMetadataLoaded || book.durationMs <= 0L) {
+                    // Always extract full-resolution cover art (& metadata if missing) from the downloaded .m4b
+                    val needsFullCover = !fullCoverFileFor(book.id).exists()
+                    val updatedBook = if (!book.isMetadataLoaded || book.durationMs <= 0L || needsFullCover) {
                         val parsed = M4bMetadataParser.parse(FileByteRangeSource(destFile), book.fileName)
                         val (coverFile, thumbB64) = cacheCoverArt(book.id, parsed.coverBytes)
                         book.copy(
@@ -603,6 +646,7 @@ class LibraryRepository(
                         )
                     } else {
                         book.copy(
+                            coverCacheFileName = fullCoverFileFor(book.id).name,
                             isDownloaded = true,
                             localFilePath = destFile.absolutePath
                         )
@@ -656,23 +700,25 @@ class LibraryRepository(
     private fun cacheCoverArt(bookId: String, coverBytes: ByteArray?): Pair<String?, String?> {
         if (coverBytes == null || coverBytes.isEmpty()) return null to null
         return try {
-            val safeName = "${bookId.replace(Regex("[^A-Za-z0-9._-]"), "_")}.jpg"
-            val fullFile = File(coversDir, safeName)
+            // Save untouched original full-resolution M4B cover bytes (e.g. 600x600+) for crisp Player display
+            val fullFile = fullCoverFileFor(bookId)
             fullFile.writeBytes(coverBytes)
 
-            // Also create a tiny 112x112 compressed JPEG Base64 thumbnail (~5-8 KB) for catalog JSON sync
+            // Also save a compact 160x160 JPEG thumbnail strictly for remote catalog JSON sync
             val decoded = BitmapFactory.decodeByteArray(coverBytes, 0, coverBytes.size)
             val thumbB64 = if (decoded != null) {
-                val scaled = Bitmap.createScaledBitmap(decoded, 112, 112, true)
+                val scaled = Bitmap.createScaledBitmap(decoded, 160, 160, true)
                 val out = ByteArrayOutputStream()
-                scaled.compress(Bitmap.CompressFormat.JPEG, 72, out)
+                scaled.compress(Bitmap.CompressFormat.JPEG, 78, out)
                 if (scaled !== decoded) scaled.recycle()
                 decoded.recycle()
-                Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                val thumbBytes = out.toByteArray()
+                thumbCoverFileFor(bookId).writeBytes(thumbBytes)
+                Base64.encodeToString(thumbBytes, Base64.NO_WRAP)
             } else {
                 null
             }
-            safeName to thumbB64
+            fullFile.name to thumbB64
         } catch (_: Exception) {
             null to null
         }

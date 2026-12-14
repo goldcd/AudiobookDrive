@@ -398,12 +398,19 @@ fun PlayerScreen(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // 3. Elastic Variable-Speed Scrubber + Elapsed / Remaining Timestamps
+                // 3. Chapter-Scoped Elastic Scrubber + Chapter Elapsed / Remaining & Book Summary
+                val chapStartMs = currentChap?.startMs ?: 0L
+                val chapDurationMs = currentChap?.durationMs?.takeIf { it > 0L } ?: totalDur.coerceAtLeast(1L)
+                val chapElapsedMs = (pos - chapStartMs).coerceIn(0L, chapDurationMs)
+                val chapRemainingMs = (chapDurationMs - chapElapsedMs).coerceAtLeast(0L)
+                val bookRemainingMs = (totalDur - pos).coerceAtLeast(0L)
+                val bookPercent = if (totalDur > 0L) ((pos * 100L) / totalDur).coerceIn(0L, 100L) else 0L
+
                 Column(modifier = Modifier.fillMaxWidth()) {
                     ElasticScrubber(
-                        positionMs = pos,
-                        durationMs = totalDur,
-                        chapters = activeBook.chapters,
+                        positionMs = chapElapsedMs,
+                        durationMs = chapDurationMs,
+                        baseOffsetMs = chapStartMs,
                         onScrubCommit = onSeekTo
                     )
 
@@ -415,31 +422,27 @@ fun PlayerScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = Formatters.formatDuration(pos),
+                            text = Formatters.formatDuration(chapElapsedMs),
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontWeight = FontWeight.Medium
                         )
 
                         Text(
-                            text = "Pull finger away for fine elastic scrub",
+                            text = if (totalChaps > 1) {
+                                "$bookPercent% of book • ${Formatters.formatHumanDurationShort(bookRemainingMs)} left"
+                            } else {
+                                "Pull finger away for fine elastic scrub"
+                            },
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
                         )
 
-                        val remainingText = if (settings.showChapterRemainingTime && currentChap != null) {
-                            val chapRem = (currentChap.endMs - pos).coerceAtLeast(0L)
-                            "-${Formatters.formatDuration(chapRem)} ch"
-                        } else {
-                            val bookRem = (totalDur - pos).coerceAtLeast(0L)
-                            "-${Formatters.formatDuration(bookRem)}"
-                        }
                         Text(
-                            text = remainingText,
+                            text = "-${Formatters.formatDuration(chapRemainingMs)}",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.clickable { onToggleRemainingTimeMode() }
+                            fontWeight = FontWeight.Medium
                         )
                     }
                 }
