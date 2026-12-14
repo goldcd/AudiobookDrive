@@ -173,13 +173,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Library Actions ---
 
-    fun activateSampleLibrary() {
-        _driveBrowser.update { it.copy(isOpen = false) }
-        viewModelScope.launch {
-            repository.activateDemoLibrary()
-        }
-    }
-
     fun refreshLibrary() {
         viewModelScope.launch {
             repository.syncLibraryWithRemote(pushOnly = false)

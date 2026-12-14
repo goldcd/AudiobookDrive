@@ -6,7 +6,6 @@ import android.graphics.BitmapFactory
 import android.util.Base64
 import com.goldcd.audiobookdrive.drive.GoogleAuthManager
 import com.goldcd.audiobookdrive.drive.GoogleDriveClient
-import com.goldcd.audiobookdrive.m4b.DemoM4bGenerator
 import com.goldcd.audiobookdrive.m4b.FileByteRangeSource
 import com.goldcd.audiobookdrive.m4b.M4bMetadataParser
 import com.goldcd.audiobookdrive.m4b.ParsedM4bMetadata
@@ -137,19 +136,11 @@ class LibraryRepository(
         // Ensure all locally downloaded .m4b files have full-resolution cover artwork extracted
         upgradeDownloadedBookCovers()
 
-        // If already configured for Demo mode, ensure demo cloud files exist; if Drive mode, trigger background refresh
-        when (_playerState.value.settings.sourceMode) {
-            LibrarySourceMode.DEMO_LIBRARY -> {
-                if (_books.value.isEmpty()) {
-                    activateDemoLibrary()
-                }
-            }
-            LibrarySourceMode.GOOGLE_DRIVE -> {
-                if (!_playerState.value.settings.driveFolderId.isNullOrBlank()) {
-                    syncLibraryWithRemote(pushOnly = false)
-                }
-            }
-            LibrarySourceMode.UNCONFIGURED -> Unit
+        // Trigger background refresh when Google Drive library is configured
+        if (_playerState.value.settings.sourceMode == LibrarySourceMode.GOOGLE_DRIVE &&
+            !_playerState.value.settings.driveFolderId.isNullOrBlank()
+        ) {
+            syncLibraryWithRemote(pushOnly = false)
         }
     }
 
@@ -343,86 +334,6 @@ class LibraryRepository(
     }
 
     /**
-     * Activates the built-in playable multi-chapter M4B sample library for immediate testing on PC / phone.
-     */
-    suspend fun activateDemoLibrary() {
-        syncMutex.withLock {
-            _syncStatus.value = SyncStatus(isSyncing = true, message = "Generating playable multi-chapter M4B sample books...")
-            try {
-                val cloudDir = withContext(Dispatchers.Default) {
-                    DemoM4bGenerator.ensureDemoCloudFiles(context)
-                }
-                val now = System.currentTimeMillis()
-                val builtEntries = mutableListOf<AudiobookEntry>()
-
-                DemoM4bGenerator.specs.forEachIndexed { idx, spec ->
-                    _syncStatus.value = SyncStatus(
-                        isSyncing = true,
-                        message = "Indexing ${spec.title}...",
-                        completedCount = idx,
-                        totalCount = DemoM4bGenerator.specs.size
-                    )
-                    val cloudFile = File(cloudDir, "${spec.slug}.m4b")
-                    val bookId = "demo_${spec.slug}"
-                    val parsed = M4bMetadataParser.parse(FileByteRangeSource(cloudFile), spec.fileName)
-                    val (coverFileName, thumbB64) = cacheCoverArt(bookId, parsed.coverBytes)
-
-                    val localDest = localAudioFileFor(bookId)
-                    if (spec.initiallyDownloaded && !localDest.exists()) {
-                        cloudFile.copyTo(localDest, overwrite = true)
-                    }
-
-                    val entry = hydrateLocalFiles(
-                        AudiobookEntry(
-                            id = bookId,
-                            driveFileId = null,
-                            fileName = spec.fileName,
-                            relativePath = spec.relativePath,
-                            title = parsed.title ?: spec.title,
-                            author = parsed.author ?: spec.author,
-                            narrator = parsed.narrator ?: spec.narrator,
-                            description = parsed.description ?: spec.description,
-                            sizeBytes = cloudFile.length(),
-                            dateAddedEpochMs = now - spec.addedOffsetHoursAgo * 3_600_000L,
-                            durationMs = parsed.durationMs,
-                            chapters = parsed.chapters,
-                            coverCacheFileName = coverFileName,
-                            coverBase64Thumb = thumbB64,
-                            isMetadataLoaded = true
-                        )
-                    )
-                    builtEntries += entry
-                }
-
-                _books.value = builtEntries
-                persistCatalogLocally("demo_root", builtEntries)
-
-                val firstLocal = builtEntries.firstOrNull { it.isDownloaded }
-                updateSettings { s ->
-                    s.copy(
-                        sourceMode = LibrarySourceMode.DEMO_LIBRARY,
-                        driveFolderName = "Sample M4B Cloud Library",
-                        lastActiveBookId = s.lastActiveBookId?.takeIf { id -> builtEntries.any { it.id == id && it.isDownloaded } }
-                            ?: firstLocal?.id
-                    )
-                }
-
-                _syncStatus.value = SyncStatus(
-                    isSyncing = false,
-                    message = "Sample M4B library ready (${builtEntries.size} books)",
-                    lastSyncEpochMs = System.currentTimeMillis()
-                )
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                _syncStatus.value = SyncStatus(
-                    isSyncing = false,
-                    errorMessage = "Failed to generate sample library: ${e.localizedMessage}"
-                )
-            }
-        }
-    }
-
-    /**
      * Selects a Google Drive folder as the audiobook library root and performs a full metadata + JSON state sync.
      */
     suspend fun selectGoogleDriveFolder(folderId: String, folderName: String, accountEmail: String?) {
@@ -443,10 +354,6 @@ class LibraryRepository(
      */
     suspend fun syncLibraryWithRemote(pushOnly: Boolean = false) {
         val settings = _playerState.value.settings
-        if (settings.sourceMode == LibrarySourceMode.DEMO_LIBRARY) {
-            activateDemoLibrary()
-            return
-        }
         val folderId = settings.driveFolderId
         if (settings.sourceMode != LibrarySourceMode.GOOGLE_DRIVE || folderId.isNullOrBlank()) return
 
@@ -605,25 +512,14 @@ class LibraryRepository(
                     _downloadProgress.update { it + (book.id to 0.01f) }
                     val destFile = localAudioFileFor(book.id)
 
-                    if (book.driveFileId != null) {
-                        driveClient.downloadM4bFile(
-                            fileId = book.driveFileId,
-                            destFile = destFile,
-                            expectedBytes = book.sizeBytes
-                        ) { downloaded, total ->
-                            val frac = if (total > 0) (downloaded.toFloat() / total.toFloat()).coerceIn(0.01f, 0.99f) else 0.5f
-                            _downloadProgress.update { it + (book.id to frac) }
-                        }
-                    } else if (book.id.startsWith("demo_")) {
-                        // Simulate cloud download progress from demo cloud directory
-                        val slug = book.id.removePrefix("demo_")
-                        val cloudDir = DemoM4bGenerator.ensureDemoCloudFiles(context)
-                        val src = File(cloudDir, "$slug.m4b")
-                        for (step in 1..10) {
-                            delay(80)
-                            _downloadProgress.update { it + (book.id to (step / 10f)) }
-                        }
-                        src.copyTo(destFile, overwrite = true)
+                    val driveId = book.driveFileId ?: return@launch
+                    driveClient.downloadM4bFile(
+                        fileId = driveId,
+                        destFile = destFile,
+                        expectedBytes = book.sizeBytes
+                    ) { downloaded, total ->
+                        val frac = if (total > 0) (downloaded.toFloat() / total.toFloat()).coerceIn(0.01f, 0.99f) else 0.5f
+                        _downloadProgress.update { it + (book.id to frac) }
                     }
 
                     // Always extract full-resolution cover art (& metadata if missing) from the downloaded .m4b

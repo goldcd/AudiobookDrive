@@ -72,8 +72,7 @@ fun DriveFolderPickerDialog(
     onAuthResolutionResult: (android.content.Intent?) -> Unit,
     onOpenFolder: (DriveFolderItem) -> Unit,
     onCreateFolder: (String) -> Unit,
-    onSelectCurrentFolder: () -> Unit,
-    onUseSampleLibrary: () -> Unit
+    onSelectCurrentFolder: () -> Unit
 ) {
     if (!state.isOpen) return
 
@@ -177,28 +176,11 @@ fun DriveFolderPickerDialog(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        Button(
+                            onClick = onRetryAuth,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Button(
-                                onClick = onRetryAuth,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("Sign In with Google")
-                            }
-                            OutlinedButton(
-                                onClick = onUseSampleLibrary,
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    Icons.Default.LibraryMusic,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Sample Mode")
-                            }
+                            Text("Sign In with Google")
                         }
 
                         Spacer(modifier = Modifier.height(8.dp))

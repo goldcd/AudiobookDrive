@@ -68,8 +68,7 @@ fun SettingsScreen(
     onSelectTheme: (ThemePreference) -> Unit,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onOpenDrivePicker: () -> Unit,
-    onBackupJsonNow: () -> Unit,
-    onActivateSampleLibrary: () -> Unit
+    onBackupJsonNow: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
     var showJsonPreview by remember { mutableStateOf(false) }
@@ -126,9 +125,7 @@ fun SettingsScreen(
                     text = when (settings.sourceMode) {
                         LibrarySourceMode.GOOGLE_DRIVE ->
                             "Folder: ${settings.driveFolderName ?: "Selected"}\nAccount: ${settings.accountEmail ?: "Connected"}"
-                        LibrarySourceMode.DEMO_LIBRARY ->
-                            "Active Source: Built-in Playable Sample M4B Library"
-                        LibrarySourceMode.UNCONFIGURED ->
+                        else ->
                             "No Google Drive folder connected yet."
                     },
                     style = MaterialTheme.typography.bodyMedium
@@ -177,15 +174,6 @@ fun SettingsScreen(
                         Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("View JSON")
-                    }
-                }
-
-                if (settings.sourceMode != LibrarySourceMode.DEMO_LIBRARY) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    TextButton(onClick = onActivateSampleLibrary) {
-                        Icon(Icons.Default.LibraryMusic, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Switch to Sample M4B Library (Offline Test)")
                     }
                 }
             }

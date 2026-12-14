@@ -86,8 +86,7 @@ fun ManageLibraryScreen(
     onToggleLocalStorage: (AudiobookEntry, Boolean) -> Unit,
     onPlayLocalBook: (AudiobookEntry) -> Unit,
     onRefreshLibrary: () -> Unit,
-    onOpenDrivePicker: () -> Unit,
-    onActivateSampleLibrary: () -> Unit
+    onOpenDrivePicker: () -> Unit
 ) {
     Scaffold(
         topBar = {
@@ -280,17 +279,13 @@ fun ManageLibraryScreen(
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "Select an existing Google Drive folder (or create a new one), or load the built-in multi-chapter sample M4Bs.",
+                            text = "Select an existing Google Drive folder (or create a new one) to sync your M4B audiobooks.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(modifier = Modifier.height(16.dp))
                         Button(onClick = onOpenDrivePicker, modifier = Modifier.fillMaxWidth()) {
                             Text("Choose / Create Google Drive Folder")
-                        }
-                        Spacer(modifier = Modifier.height(8.dp))
-                        OutlinedButton(onClick = onActivateSampleLibrary, modifier = Modifier.fillMaxWidth()) {
-                            Text("Load Playable Sample M4B Library")
                         }
                     }
                 }

@@ -114,8 +114,7 @@ fun PlayerScreen(
     onCancelSleepTimer: () -> Unit,
     onToggleRemainingTimeMode: () -> Unit,
     onOpenManageLibrary: () -> Unit,
-    onOpenDrivePicker: () -> Unit,
-    onActivateSampleLibrary: () -> Unit
+    onOpenDrivePicker: () -> Unit
 ) {
     var bookDropdownExpanded by remember { mutableStateOf(false) }
     var showChaptersSheet by remember { mutableStateOf(false) }
@@ -256,7 +255,6 @@ fun PlayerScreen(
                 allBooksCount = allBooksCount,
                 syncStatus = syncStatus,
                 onOpenDrivePicker = onOpenDrivePicker,
-                onActivateSampleLibrary = onActivateSampleLibrary,
                 onOpenManageLibrary = onOpenManageLibrary,
                 modifier = Modifier
                     .fillMaxSize()
@@ -808,7 +806,6 @@ private fun EmptyPlayerWelcomeState(
     allBooksCount: Int,
     syncStatus: SyncStatus,
     onOpenDrivePicker: () -> Unit,
-    onActivateSampleLibrary: () -> Unit,
     onOpenManageLibrary: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -869,15 +866,6 @@ private fun EmptyPlayerWelcomeState(
                         Icon(Icons.Default.Cloud, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("Select or Create Google Drive Folder")
-                    }
-                    Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedButton(
-                        onClick = onActivateSampleLibrary,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Icon(Icons.Default.LibraryMusic, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Load Playable Sample M4B Library")
                     }
                 } else {
                     Text(

@@ -149,6 +149,24 @@ class PlayerControllerManager(
     }
 
     fun loadBook(book: AudiobookEntry, autoPlay: Boolean) {
+        val existingMc = controller
+        // Fast-path: if this book is already loaded in ExoPlayer, keep playback completely uninterrupted!
+        if (existingMc != null &&
+            existingMc.currentMediaItem?.mediaId == book.id &&
+            existingMc.playbackState != Player.STATE_IDLE
+        ) {
+            _uiState.update { it.copy(activeBook = book) }
+            if (autoPlay && !existingMc.isPlaying) {
+                if (existingMc.playbackState == Player.STATE_ENDED) {
+                    existingMc.seekTo(0L)
+                }
+                existingMc.volume = 1.0f
+                existingMc.play()
+            }
+            syncSnapshotFromController()
+            return
+        }
+
         val localPath = book.localFilePath ?: return
         val localFile = File(localPath)
         if (!localFile.exists()) return
@@ -189,6 +207,15 @@ class PlayerControllerManager(
                 connectMediaController()
                 controller
             } ?: return@launch
+
+            if (mc.currentMediaItem?.mediaId == book.id && mc.playbackState != Player.STATE_IDLE) {
+                if (autoPlay && !mc.isPlaying) {
+                    mc.volume = 1.0f
+                    mc.play()
+                }
+                syncSnapshotFromController()
+                return@launch
+            }
 
             // Save outgoing book's exact position before switching
             if (mc.currentMediaItem != null && mc.currentMediaItem?.mediaId != book.id) {
