@@ -50,7 +50,7 @@ import kotlin.math.abs
 import kotlin.math.pow
 
 /**
- * Audible-inspired "Elastic" Variable-Speed Timeline Scrubber.
+ * "Elastic" Variable-Speed Timeline Scrubber.
  *
  * - Dragging horizontally directly on the bar (|Δy| <= 24dp): 1.0x direct 1:1 scrubbing.
  * - Dragging horizontally while holding your finger vertically away from the bar (|Δy| > 24dp):

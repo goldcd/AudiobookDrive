@@ -58,6 +58,7 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
     val playerState by viewModel.playerUiState.collectAsStateWithLifecycle()
     val allBooks by viewModel.allBooks.collectAsStateWithLifecycle()
     val downloadedBooks by viewModel.downloadedBooks.collectAsStateWithLifecycle()
+    val unlinkedLocalCount by viewModel.unlinkedLocalBooksCount.collectAsStateWithLifecycle()
     val filteredBooks by viewModel.filteredAndSortedBooks.collectAsStateWithLifecycle()
     val filterState by viewModel.filterState.collectAsStateWithLifecycle()
     val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
@@ -67,6 +68,12 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
 
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+
+    val drawerSubtitle = when (val count = syncedState.settings.libraries.size) {
+        0 -> "M4B Audiobook Player"
+        1 -> syncedState.settings.libraries.first().displayName
+        else -> "$count libraries connected"
+    }
 
     BackHandler(enabled = drawerState.isOpen || destination != AppDestination.PLAYER) {
         if (drawerState.isOpen) {
@@ -90,8 +97,7 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = syncedState.settings.driveFolderName
-                                ?: "M4B Audiobook Player",
+                            text = drawerSubtitle,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -179,7 +185,7 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
                             }
                         },
                         onOpenManageLibrary = { viewModel.navigateTo(AppDestination.LIBRARY) },
-                        onOpenDrivePicker = viewModel::openDriveFolderPicker
+                        onOpenDrivePicker = { viewModel.openDriveFolderPicker() }
                     )
                 }
 
@@ -188,6 +194,7 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
                         books = filteredBooks,
                         totalBooksCount = allBooks.size,
                         downloadedCount = downloadedBooks.size,
+                        unlinkedLocalCount = unlinkedLocalCount,
                         localStorageBytes = viewModel.getLocalStorageBytes(),
                         filterState = filterState,
                         bookStates = syncedState.bookStates,
@@ -198,6 +205,7 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
                         resolveCoverFile = viewModel::getCoverFile,
                         onOpenDrawer = { scope.launch { drawerState.open() } },
                         onSearchQueryChange = viewModel::setSearchQuery,
+                        onSelectLibraryFilter = viewModel::setLibraryFilter,
                         onSelectSortOption = viewModel::setSortOption,
                         onToggleSortDirection = viewModel::toggleSortDirection,
                         onToggleLocalStorage = viewModel::toggleLocalStorage,
@@ -205,7 +213,7 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
                             viewModel.selectBookForPlayback(book, autoPlay = true, switchToPlayer = true)
                         },
                         onRefreshLibrary = viewModel::refreshLibrary,
-                        onOpenDrivePicker = viewModel::openDriveFolderPicker
+                        onOpenDrivePicker = { viewModel.openDriveFolderPicker() }
                     )
                 }
 
@@ -221,6 +229,8 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
                         onSelectTheme = viewModel::setThemePreference,
                         onUpdateSettings = viewModel::updateAppSettings,
                         onOpenDrivePicker = viewModel::openDriveFolderPicker,
+                        onEditLibrary = viewModel::updateLibraryMount,
+                        onRemoveLibrary = viewModel::removeLibraryMount,
                         onBackupJsonNow = viewModel::backupProgressJsonNow
                     )
                 }
@@ -234,9 +244,11 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
                 onRetryAuth = viewModel::startGoogleDriveAuth,
                 onConsumePendingIntent = viewModel::consumePendingAuthIntent,
                 onAuthResolutionResult = viewModel::onGoogleAuthResolutionResult,
+                onSelectTab = viewModel::selectDrivePickerTab,
                 onOpenFolder = viewModel::openDriveSubfolder,
-                onCreateFolder = viewModel::createNewDriveFolder,
-                onSelectCurrentFolder = viewModel::confirmCurrentDriveFolder
+                onSelectCurrentFolder = viewModel::confirmCurrentDriveFolder,
+                onLinkInputChange = viewModel::setDriveLinkInput,
+                onConfirmPastedLink = viewModel::resolveAndAddPastedDriveLink
             )
         }
     }

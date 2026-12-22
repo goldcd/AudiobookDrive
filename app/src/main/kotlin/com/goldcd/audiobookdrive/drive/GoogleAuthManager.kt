@@ -21,17 +21,17 @@ sealed class DriveAuthOutcome {
 /**
  * Manages Google OAuth 2.0 authorization for Google Drive using Play Services Identity AuthorizationClient.
  *
- * Scopes requested:
- * - drive.readonly: Recursively scan existing Google Drive folders and stream/download .m4b audiobooks
- *   with zero risk of modifying or deleting library files.
- * - drive.file: Create a new library folder if requested, and store/sync app-created JSON state files
- *   (audiobookdrive_state.json and audiobookdrive_catalog.json).
+ * Scopes requested (minimal read-only + hidden app-data footprint):
+ * - drive.readonly: Strictly read-only access to scan and download .m4b audiobooks from My Drive
+ *   and folders shared with the user. Zero permission to modify or delete user Drive files.
+ * - drive.appdata: Read/write private app configuration, library mounts, catalog caches, and listening
+ *   positions inside Google Drive's hidden `appDataFolder` (invisible in My Drive).
  */
 class GoogleAuthManager(private val context: Context) {
 
     companion object {
         const val SCOPE_DRIVE_READONLY = "https://www.googleapis.com/auth/drive.readonly"
-        const val SCOPE_DRIVE_FILE = "https://www.googleapis.com/auth/drive.file"
+        const val SCOPE_DRIVE_APPDATA = "https://www.googleapis.com/auth/drive.appdata"
         const val SCOPE_EMAIL = "email"
     }
 
@@ -48,7 +48,7 @@ class GoogleAuthManager(private val context: Context) {
             .setRequestedScopes(
                 listOf(
                     Scope(SCOPE_DRIVE_READONLY),
-                    Scope(SCOPE_DRIVE_FILE),
+                    Scope(SCOPE_DRIVE_APPDATA),
                     Scope(SCOPE_EMAIL)
                 )
             )

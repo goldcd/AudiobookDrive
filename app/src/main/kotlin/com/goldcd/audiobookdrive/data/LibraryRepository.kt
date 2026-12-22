@@ -12,11 +12,16 @@ import com.goldcd.audiobookdrive.m4b.ParsedM4bMetadata
 import com.goldcd.audiobookdrive.model.AppSettings
 import com.goldcd.audiobookdrive.model.AudiobookEntry
 import com.goldcd.audiobookdrive.model.BookPlaybackState
+import com.goldcd.audiobookdrive.model.DriveFolderItem
+import com.goldcd.audiobookdrive.model.LibraryColorPalette
+import com.goldcd.audiobookdrive.model.LibraryMount
+import com.goldcd.audiobookdrive.model.LibraryProvider
 import com.goldcd.audiobookdrive.model.LibrarySourceMode
 import com.goldcd.audiobookdrive.model.SyncStatus
 import com.goldcd.audiobookdrive.model.SyncedCatalog
 import com.goldcd.audiobookdrive.model.SyncedPlayerState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,29 +48,44 @@ class LibraryRepository(
 ) {
     companion object {
         const val STATE_JSON_FILENAME = "audiobookdrive_state.json"
-        const val CATALOG_JSON_FILENAME = "audiobookdrive_catalog.json"
+        const val LEGACY_CATALOG_JSON_FILENAME = "audiobookdrive_catalog.json"
+        const val UNLINKED_LOCAL_JSON_FILENAME = "audiobookdrive_unlinked_local.json"
 
         fun mergePlayerStates(local: SyncedPlayerState, remote: SyncedPlayerState): SyncedPlayerState {
+            val localNorm = local.migratedIfNeeded()
+            val remoteNorm = remote.migratedIfNeeded()
+
             val mergedBooks = HashMap<String, BookPlaybackState>()
-            for ((id, state) in local.bookStates) {
+            for ((id, state) in localNorm.bookStates) {
                 mergedBooks[id] = state
             }
-            for ((id, rState) in remote.bookStates) {
+            for ((id, rState) in remoteNorm.bookStates) {
                 val lState = mergedBooks[id]
                 if (lState == null || rState.lastPlayedEpochMs > lState.lastPlayedEpochMs) {
                     mergedBooks[id] = rState
                 }
             }
-            val newerSettings = if (remote.settings.settingsUpdatedEpochMs > local.settings.settingsUpdatedEpochMs) {
-                remote.settings.copy(
-                    accountEmail = local.settings.accountEmail ?: remote.settings.accountEmail
-                )
-            } else {
-                local.settings
+            val newerSettings = when {
+                remoteNorm.settings.settingsUpdatedEpochMs > localNorm.settings.settingsUpdatedEpochMs -> {
+                    remoteNorm.settings.copy(
+                        accountEmail = localNorm.settings.accountEmail ?: remoteNorm.settings.accountEmail
+                    )
+                }
+                localNorm.settings.libraries.isEmpty() && remoteNorm.settings.libraries.isNotEmpty() &&
+                    localNorm.settings.settingsUpdatedEpochMs == 0L -> {
+                    remoteNorm.settings.copy(
+                        accountEmail = localNorm.settings.accountEmail ?: remoteNorm.settings.accountEmail
+                    )
+                }
+                else -> localNorm.settings
             }
             return SyncedPlayerState(
-                schemaVersion = 1,
-                updatedAtEpochMs = maxOf(local.updatedAtEpochMs, remote.updatedAtEpochMs, System.currentTimeMillis()),
+                schemaVersion = 2,
+                updatedAtEpochMs = maxOf(
+                    localNorm.updatedAtEpochMs,
+                    remoteNorm.updatedAtEpochMs,
+                    System.currentTimeMillis()
+                ),
                 settings = newerSettings,
                 bookStates = mergedBooks
             )
@@ -75,6 +95,10 @@ class LibraryRepository(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val diskMutex = Mutex()
     private val syncMutex = Mutex()
+    private val initialLoadDeferred = CompletableDeferred<Unit>()
+
+    @Volatile
+    var onExternalWidgetRefreshRequested: (() -> Unit)? = null
 
     private val json = Json {
         prettyPrint = true
@@ -86,12 +110,13 @@ class LibraryRepository(
         (context.getExternalFilesDir("audiobooks") ?: File(context.filesDir, "audiobooks")).apply { mkdirs() }
     }
 
-    private val coversDir: File by lazy {
+    val coversDir: File by lazy {
         File(context.filesDir, "covers").apply { mkdirs() }
     }
 
     private val localStateFile: File by lazy { File(context.filesDir, STATE_JSON_FILENAME) }
-    private val localCatalogFile: File by lazy { File(context.filesDir, CATALOG_JSON_FILENAME) }
+    private val legacyCatalogFile: File by lazy { File(context.filesDir, LEGACY_CATALOG_JSON_FILENAME) }
+    private val unlinkedLocalFile: File by lazy { File(context.filesDir, UNLINKED_LOCAL_JSON_FILENAME) }
 
     private val _playerState = MutableStateFlow(SyncedPlayerState())
     val playerState: StateFlow<SyncedPlayerState> = _playerState.asStateFlow()
@@ -110,42 +135,126 @@ class LibraryRepository(
 
     init {
         scope.launch {
-            loadFromLocalDisk()
+            try {
+                loadFromLocalDisk()
+            } finally {
+                initialLoadDeferred.complete(Unit)
+            }
+            upgradeDownloadedBookCovers()
+            notifyWidgetsChanged()
+
+            if (_playerState.value.settings.hasConfiguredLibraries ||
+                !_playerState.value.settings.accountEmail.isNullOrBlank()
+            ) {
+                syncLibraryWithRemote(pushOnly = false)
+            }
         }
     }
 
+    suspend fun awaitInitialLoad() {
+        initialLoadDeferred.await()
+    }
+
+    private fun notifyWidgetsChanged() {
+        onExternalWidgetRefreshRequested?.invoke()
+    }
+
+    private fun catalogFileNameFor(libraryId: String): String =
+        "audiobookdrive_catalog_${safeFileStem(libraryId)}.json"
+
+    private fun localCatalogFileFor(libraryId: String): File =
+        File(context.filesDir, catalogFileNameFor(libraryId))
+
     private suspend fun loadFromLocalDisk() {
+        var didMigrateState = false
         diskMutex.withLock {
             if (localStateFile.exists()) {
                 runCatching {
                     json.decodeFromString<SyncedPlayerState>(localStateFile.readText())
-                }.onSuccess { loaded ->
-                    _playerState.value = loaded
+                }.onSuccess { rawLoaded ->
+                    val migrated = rawLoaded.migratedIfNeeded()
+                    didMigrateState = migrated != rawLoaded
+                    _playerState.value = migrated
                 }
             }
-            if (localCatalogFile.exists()) {
+
+            val libraries = _playerState.value.settings.libraries
+            val assembled = LinkedHashMap<String, AudiobookEntry>()
+
+            // Migrate legacy v1 catalog file into the single migrated library if needed
+            if (libraries.size == 1 && legacyCatalogFile.exists()) {
+                val firstLib = libraries.first()
+                val targetFile = localCatalogFileFor(firstLib.id)
+                if (!targetFile.exists()) {
+                    runCatching {
+                        val legacyCat = json.decodeFromString<SyncedCatalog>(legacyCatalogFile.readText())
+                        val upgradedBooks = legacyCat.books.mapValues { (_, entry) ->
+                            entry.copy(
+                                provider = firstLib.provider,
+                                remoteFileId = entry.effectiveRemoteFileId ?: entry.id,
+                                libraryId = firstLib.id
+                            )
+                        }
+                        val migratedCat = SyncedCatalog(
+                            schemaVersion = 2,
+                            libraryId = firstLib.id,
+                            folderId = firstLib.remoteFolderId,
+                            updatedAtEpochMs = legacyCat.updatedAtEpochMs,
+                            books = upgradedBooks
+                        )
+                        targetFile.writeText(json.encodeToString(migratedCat))
+                    }
+                }
+            }
+
+            // 1. Load cached catalogs for all currently mounted libraries
+            for (lib in libraries) {
+                val catFile = localCatalogFileFor(lib.id)
+                if (catFile.exists()) {
+                    runCatching {
+                        json.decodeFromString<SyncedCatalog>(catFile.readText())
+                    }.onSuccess { catalog ->
+                        for (entry in catalog.books.values) {
+                            if (!assembled.containsKey(entry.id)) {
+                                assembled[entry.id] = hydrateLocalFiles(
+                                    entry.copy(
+                                        libraryId = lib.id,
+                                        provider = lib.provider,
+                                        remoteFileId = entry.effectiveRemoteFileId ?: entry.id
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Load any unlinked local-only books (downloaded books whose source library was later removed)
+            if (unlinkedLocalFile.exists()) {
                 runCatching {
-                    json.decodeFromString<SyncedCatalog>(localCatalogFile.readText())
-                }.onSuccess { catalog ->
-                    val hydrated = catalog.books.values.map { hydrateLocalFiles(it) }
-                    _books.value = hydrated
+                    json.decodeFromString<SyncedCatalog>(unlinkedLocalFile.readText())
+                }.onSuccess { unlinkedCat ->
+                    for (entry in unlinkedCat.books.values) {
+                        if (!assembled.containsKey(entry.id)) {
+                            val hydrated = hydrateLocalFiles(entry.copy(libraryId = null))
+                            if (hydrated.isDownloaded && hydrated.localFilePath != null) {
+                                assembled[hydrated.id] = hydrated
+                            }
+                        }
+                    }
                 }
             }
+
+            _books.value = assembled.values.toList()
         }
 
-        // Ensure all locally downloaded .m4b files have full-resolution cover artwork extracted
-        upgradeDownloadedBookCovers()
-
-        // Trigger background refresh when Google Drive library is configured
-        if (_playerState.value.settings.sourceMode == LibrarySourceMode.GOOGLE_DRIVE &&
-            !_playerState.value.settings.driveFolderId.isNullOrBlank()
-        ) {
-            syncLibraryWithRemote(pushOnly = false)
+        if (didMigrateState) {
+            persistStateLocally()
         }
     }
 
-    private fun safeFileStem(bookId: String): String =
-        bookId.replace(Regex("[^A-Za-z0-9._-]"), "_")
+    private fun safeFileStem(value: String): String =
+        value.replace(Regex("[^A-Za-z0-9._-]"), "_")
 
     private fun localAudioFileFor(bookId: String): File {
         return File(audiobooksDir, "${safeFileStem(bookId)}.m4b")
@@ -158,11 +267,9 @@ class LibraryRepository(
         File(coversDir, "${safeFileStem(bookId)}_thumb.jpg")
 
     fun getCoverFile(book: AudiobookEntry): File? {
-        // 1. Prefer untouched full-resolution embedded M4B cover artwork whenever available
         val fullFile = fullCoverFileFor(book.id)
         if (fullFile.exists() && fullFile.length() > 0L) return fullFile
 
-        // 2. Fall back to compact synced catalog thumbnail only for remote-only books
         val thumbFile = thumbCoverFileFor(book.id)
         if (thumbFile.exists() && thumbFile.length() > 0L) return thumbFile
 
@@ -174,6 +281,11 @@ class LibraryRepository(
             }
         }
         return null
+    }
+
+    fun isBookUnlinked(book: AudiobookEntry): Boolean {
+        val libId = book.libraryId ?: return true
+        return _playerState.value.settings.libraries.none { it.id == libId }
     }
 
     private fun hydrateLocalFiles(entry: AudiobookEntry): AudiobookEntry {
@@ -193,6 +305,7 @@ class LibraryRepository(
             else -> entry.coverCacheFileName
         }
         return entry.copy(
+            remoteFileId = entry.effectiveRemoteFileId ?: entry.id,
             coverCacheFileName = activeCoverName,
             isDownloaded = exists,
             localFilePath = if (exists) localFile.absolutePath else null
@@ -231,12 +344,22 @@ class LibraryRepository(
     suspend fun updateSettings(transform: (AppSettings) -> AppSettings) {
         val now = System.currentTimeMillis()
         _playerState.update { current ->
+            val updated = transform(current.settings)
+            val effectiveMode = if (updated.libraries.isNotEmpty()) {
+                LibrarySourceMode.GOOGLE_DRIVE
+            } else {
+                LibrarySourceMode.UNCONFIGURED
+            }
             current.copy(
                 updatedAtEpochMs = now,
-                settings = transform(current.settings).copy(settingsUpdatedEpochMs = now)
+                settings = updated.copy(
+                    sourceMode = effectiveMode,
+                    settingsUpdatedEpochMs = now
+                )
             )
         }
         persistStateLocally()
+        notifyWidgetsChanged()
         scheduleRemoteStateBackup(delayMs = 1_500L)
     }
 
@@ -270,6 +393,7 @@ class LibraryRepository(
         }
         persistStateLocally()
         if (immediateRemoteSync) {
+            notifyWidgetsChanged()
             scheduleRemoteStateBackup(delayMs = 300L)
         } else {
             scheduleRemoteStateBackup(delayMs = 15_000L)
@@ -280,221 +404,488 @@ class LibraryRepository(
         val snapshot = _playerState.value
         diskMutex.withLock {
             withContext(Dispatchers.IO) {
-                val tmp = File(localStateFile.parentFile, "$STATE_JSON_FILENAME.tmp")
-                tmp.writeText(json.encodeToString(snapshot))
-                if (localStateFile.exists()) localStateFile.delete()
-                if (!tmp.renameTo(localStateFile)) {
-                    tmp.copyTo(localStateFile, overwrite = true)
-                    tmp.delete()
+                atomicWriteText(localStateFile, json.encodeToString(snapshot))
+            }
+        }
+    }
+
+    private suspend fun persistLibraryCatalogLocally(
+        library: LibraryMount,
+        entries: List<AudiobookEntry>
+    ): String {
+        val catalog = SyncedCatalog(
+            schemaVersion = 2,
+            libraryId = library.id,
+            folderId = library.remoteFolderId,
+            updatedAtEpochMs = System.currentTimeMillis(),
+            books = entries.associateBy { it.id }.mapValues { (_, b) ->
+                b.copy(
+                    libraryId = library.id,
+                    isDownloaded = false,
+                    localFilePath = null
+                )
+            }
+        )
+        val encoded = json.encodeToString(catalog)
+        diskMutex.withLock {
+            withContext(Dispatchers.IO) {
+                atomicWriteText(localCatalogFileFor(library.id), encoded)
+            }
+        }
+        return encoded
+    }
+
+    private suspend fun persistUnlinkedLocalBooks(entries: List<AudiobookEntry>) {
+        val unlinkedDownloaded = entries.filter {
+            isBookUnlinked(it) && it.isDownloaded && !it.localFilePath.isNullOrBlank()
+        }
+        diskMutex.withLock {
+            withContext(Dispatchers.IO) {
+                if (unlinkedDownloaded.isEmpty()) {
+                    if (unlinkedLocalFile.exists()) unlinkedLocalFile.delete()
+                } else {
+                    val cat = SyncedCatalog(
+                        schemaVersion = 2,
+                        libraryId = "",
+                        folderId = "",
+                        updatedAtEpochMs = System.currentTimeMillis(),
+                        books = unlinkedDownloaded.associateBy { it.id }.mapValues { (_, b) ->
+                            b.copy(libraryId = null)
+                        }
+                    )
+                    atomicWriteText(unlinkedLocalFile, json.encodeToString(cat))
                 }
             }
         }
     }
 
-    private suspend fun persistCatalogLocally(folderId: String, entries: List<AudiobookEntry>) {
-        val catalog = SyncedCatalog(
-            schemaVersion = 1,
-            folderId = folderId,
-            updatedAtEpochMs = System.currentTimeMillis(),
-            books = entries.associateBy { it.id }.mapValues { (_, b) ->
-                // Strip device-local paths before persisting shared catalog JSON
-                b.copy(isDownloaded = false, localFilePath = null)
-            }
-        )
-        diskMutex.withLock {
-            withContext(Dispatchers.IO) {
-                val tmp = File(localCatalogFile.parentFile, "$CATALOG_JSON_FILENAME.tmp")
-                tmp.writeText(json.encodeToString(catalog))
-                if (localCatalogFile.exists()) localCatalogFile.delete()
-                if (!tmp.renameTo(localCatalogFile)) {
-                    tmp.copyTo(localCatalogFile, overwrite = true)
-                    tmp.delete()
-                }
-            }
+    private fun atomicWriteText(targetFile: File, content: String) {
+        targetFile.parentFile?.mkdirs()
+        val tmp = File(targetFile.parentFile, "${targetFile.name}.tmp")
+        tmp.writeText(content)
+        if (targetFile.exists()) targetFile.delete()
+        if (!tmp.renameTo(targetFile)) {
+            tmp.copyTo(targetFile, overwrite = true)
+            tmp.delete()
         }
     }
 
     private fun scheduleRemoteStateBackup(delayMs: Long) {
-        if (_playerState.value.settings.sourceMode != LibrarySourceMode.GOOGLE_DRIVE) return
         debouncedRemoteSyncJob?.cancel()
         debouncedRemoteSyncJob = scope.launch {
             delay(delayMs)
             runCatching {
-                val folderId = _playerState.value.settings.driveFolderId
-                val remoteRaw = driveClient.readSyncJson(folderId, STATE_JSON_FILENAME)
-                if (!remoteRaw.isNullOrBlank()) {
-                    val remoteDecoded = json.decodeFromString<SyncedPlayerState>(remoteRaw)
-                    val merged = mergePlayerStates(_playerState.value, remoteDecoded)
-                    _playerState.value = merged
-                    persistStateLocally()
-                }
-                driveClient.writeSyncJson(folderId, STATE_JSON_FILENAME, json.encodeToString(_playerState.value))
+                syncStateWithAppDataFolder()
             }
         }
     }
 
     /**
-     * Selects a Google Drive folder as the audiobook library root and performs a full metadata + JSON state sync.
+     * Reads `audiobookdrive_state.json` from Google Drive's hidden `appDataFolder` (falling back
+     * once to a user-owned legacy My Drive state file if `appDataFolder` is brand-new), merges
+     * settings & per-book listening progress, and writes the merged state back to `appDataFolder`.
      */
-    suspend fun selectGoogleDriveFolder(folderId: String, folderName: String, accountEmail: String?) {
+    private suspend fun syncStateWithAppDataFolder() {
+        var remoteRaw = driveClient.readAppDataJson(STATE_JSON_FILENAME)
+        if (remoteRaw.isNullOrBlank()) {
+            // One-time read-only migration from legacy v1 My Drive file if user is upgrading/reinstalling
+            remoteRaw = driveClient.readLegacyMyDriveJsonOnce(STATE_JSON_FILENAME)
+        }
+        if (!remoteRaw.isNullOrBlank()) {
+            runCatching {
+                json.decodeFromString<SyncedPlayerState>(remoteRaw)
+            }.onSuccess { remoteDecoded ->
+                val merged = mergePlayerStates(_playerState.value, remoteDecoded)
+                _playerState.value = merged
+                persistStateLocally()
+            }
+        }
+        driveClient.writeAppDataJson(STATE_JSON_FILENAME, json.encodeToString(_playerState.value))
+    }
+
+    // --- Library Mount Management ---
+
+    /**
+     * Adds a Google Drive folder (from My Drive, Shared with me, or a pasted Drive share link)
+     * as a read-only audiobook library mount and triggers an immediate sync.
+     */
+    suspend fun addGoogleDriveLibrary(
+        folder: DriveFolderItem,
+        folderPath: String,
+        accountEmail: String?
+    ): LibraryMount {
+        val mountId = LibraryMount.buildId(LibraryProvider.GOOGLE_DRIVE, folder.id)
+        val currentSettings = _playerState.value.settings
+        val existing = currentSettings.libraries.firstOrNull { it.id == mountId }
+        if (existing != null) {
+            if (!accountEmail.isNullOrBlank() && currentSettings.accountEmail != accountEmail) {
+                updateSettings { it.copy(accountEmail = accountEmail) }
+            }
+            syncLibraryWithRemote(pushOnly = false)
+            return existing
+        }
+
+        val effectiveEmail = accountEmail ?: currentSettings.accountEmail
+        val defaultName = GoogleDriveClient.suggestLibraryDisplayName(
+            folder = folder,
+            folderPath = folderPath,
+            signedInEmail = effectiveEmail
+        )
+        val nextColor = LibraryColorPalette.pickNextColor(
+            currentSettings.libraries.map { it.colorArgb }
+        )
+        val resolvedPath = folderPath.ifBlank { folder.name }
+        val newMount = LibraryMount(
+            id = mountId,
+            provider = LibraryProvider.GOOGLE_DRIVE,
+            remoteFolderId = folder.id,
+            displayName = defaultName,
+            colorArgb = nextColor,
+            folderPath = resolvedPath,
+            ownerName = folder.ownerName,
+            ownerEmail = folder.ownerEmail ?: effectiveEmail,
+            isSharedWithMe = folder.isShared,
+            addedAtEpochMs = System.currentTimeMillis()
+        )
+
         updateSettings { s ->
             s.copy(
-                sourceMode = LibrarySourceMode.GOOGLE_DRIVE,
-                driveFolderId = folderId,
-                driveFolderName = folderName,
-                accountEmail = accountEmail ?: s.accountEmail
+                libraries = s.libraries + newMount,
+                accountEmail = effectiveEmail,
+                driveFolderId = null,
+                driveFolderName = null
             )
+        }
+        syncLibraryWithRemote(pushOnly = false)
+        return newMount
+    }
+
+    /**
+     * Updates a library's user-chosen display name and colour swatch.
+     */
+    suspend fun updateLibraryMount(libraryId: String, newName: String, newColorArgb: Long) {
+        val trimmed = newName.trim()
+        updateSettings { s ->
+            s.copy(
+                libraries = s.libraries.map { lib ->
+                    if (lib.id == libraryId) {
+                        lib.copy(
+                            displayName = trimmed.ifEmpty { lib.displayName },
+                            colorArgb = newColorArgb
+                        )
+                    } else {
+                        lib
+                    }
+                }
+            )
+        }
+    }
+
+    /**
+     * Removes a library mount without touching any locally downloaded `.m4b` books from that library.
+     * Downloaded books become unlinked ("Local only") and remain playable.
+     */
+    suspend fun removeLibraryMount(libraryId: String) {
+        // Cancel any in-progress downloads belonging to this library
+        val inLibraryBookIds = _books.value.filter { it.libraryId == libraryId }.map { it.id }
+        for (bookId in inLibraryBookIds) {
+            activeDownloads.remove(bookId)?.cancel()
+            _downloadProgress.update { it - bookId }
+        }
+
+        // Update settings first so isBookUnlinked reflects the removal
+        updateSettings { s ->
+            s.copy(libraries = s.libraries.filterNot { it.id == libraryId })
+        }
+
+        // Keep downloaded books (marking libraryId = null), drop remote-only books from the removed library
+        val updatedBooks = _books.value.mapNotNull { book ->
+            if (book.libraryId != libraryId) {
+                book
+            } else {
+                val localFile = book.localFilePath?.let(::File)
+                if (book.isDownloaded && localFile != null && localFile.exists()) {
+                    book.copy(libraryId = null)
+                } else {
+                    null
+                }
+            }
+        }
+        _books.value = updatedBooks
+        persistUnlinkedLocalBooks(updatedBooks)
+
+        diskMutex.withLock {
+            withContext(Dispatchers.IO) {
+                val catFile = localCatalogFileFor(libraryId)
+                if (catFile.exists()) catFile.delete()
+            }
+        }
+        notifyWidgetsChanged()
+    }
+
+    /**
+     * Signs in / connects to Google Drive `appDataFolder` to restore or sync libraries & progress
+     * (useful on a fresh install or second device before picking any folder manually).
+     */
+    suspend fun syncAccountAndRestoreFromAppData(accountEmail: String?) {
+        if (!accountEmail.isNullOrBlank() && _playerState.value.settings.accountEmail != accountEmail) {
+            _playerState.update { current ->
+                current.copy(settings = current.settings.copy(accountEmail = accountEmail))
+            }
+            persistStateLocally()
         }
         syncLibraryWithRemote(pushOnly = false)
     }
 
     /**
-     * Syncs listening state JSON + discovers all `.m4b` files in the selected Google Drive folder,
-     * extracting M4B tags/chapters/cover art via partial HTTP Range reads for any newly added files.
+     * Syncs private config & listening state JSON via `appDataFolder`, then scans all mounted
+     * libraries (isolating per-library errors so one unavailable share never breaks others).
      */
     suspend fun syncLibraryWithRemote(pushOnly: Boolean = false) {
-        val settings = _playerState.value.settings
-        val folderId = settings.driveFolderId
-        if (settings.sourceMode != LibrarySourceMode.GOOGLE_DRIVE || folderId.isNullOrBlank()) return
-
         syncMutex.withLock {
-            _syncStatus.value = SyncStatus(isSyncing = true, message = "Syncing listening positions with Google Drive...")
+            _syncStatus.value = SyncStatus(
+                isSyncing = true,
+                message = "Syncing config & listening progress..."
+            )
             try {
-                // 1. Sync & merge listening positions + settings JSON
-                val remoteStateJson = driveClient.readSyncJson(folderId, STATE_JSON_FILENAME)
-                if (!remoteStateJson.isNullOrBlank()) {
-                    runCatching {
-                        json.decodeFromString<SyncedPlayerState>(remoteStateJson)
-                    }.onSuccess { remoteState ->
-                        _playerState.value = mergePlayerStates(_playerState.value, remoteState)
-                        persistStateLocally()
-                    }
-                }
-                driveClient.writeSyncJson(folderId, STATE_JSON_FILENAME, json.encodeToString(_playerState.value))
+                // 1. Sync & merge listening positions + library mounts via private appDataFolder
+                syncStateWithAppDataFolder()
 
+                val libraries = _playerState.value.settings.libraries
                 if (pushOnly) {
                     _syncStatus.value = SyncStatus(
                         isSyncing = false,
-                        message = "Listening progress backed up to Google Drive",
+                        message = "Config & listening progress synced",
                         lastSyncEpochMs = System.currentTimeMillis()
                     )
                     return
                 }
 
-                // 2. Load cached catalog JSON from Drive (if available) to avoid re-probing known M4Bs
-                _syncStatus.value = SyncStatus(isSyncing = true, message = "Scanning Google Drive folder for .m4b audiobooks...")
+                if (libraries.isEmpty()) {
+                    _syncStatus.value = SyncStatus(
+                        isSyncing = false,
+                        message = "No cloud libraries configured",
+                        lastSyncEpochMs = System.currentTimeMillis()
+                    )
+                    return
+                }
+
+                // Snapshot existing in-memory books (including any unlinked local books)
                 val existingById = HashMap<String, AudiobookEntry>()
                 _books.value.forEach { existingById[it.id] = it }
 
-                val remoteCatalogJson = driveClient.readSyncJson(folderId, CATALOG_JSON_FILENAME)
-                if (!remoteCatalogJson.isNullOrBlank()) {
-                    runCatching {
-                        json.decodeFromString<SyncedCatalog>(remoteCatalogJson)
-                    }.onSuccess { remoteCat ->
-                        for ((id, entry) in remoteCat.books) {
-                            if (existingById[id]?.isMetadataLoaded != true) {
-                                existingById[id] = entry
+                val assembledBooks = LinkedHashMap<String, AudiobookEntry>()
+                val mountErrors = HashMap<String, String?>()
+
+                // 2. Scan each mounted library with fault isolation
+                libraries.forEachIndexed { libIdx, mount ->
+                    _syncStatus.value = SyncStatus(
+                        isSyncing = true,
+                        message = "Scanning library (${libIdx + 1}/${libraries.size}): ${mount.displayName}..."
+                    )
+
+                    val catFileName = catalogFileNameFor(mount.id)
+                    val cachedForMount = HashMap<String, AudiobookEntry>()
+
+                    // Pre-populate from in-memory + local disk catalog + remote appDataFolder catalog
+                    _books.value.filter { it.libraryId == mount.id }.forEach { cachedForMount[it.id] = it }
+                    val localCatFile = localCatalogFileFor(mount.id)
+                    if (localCatFile.exists()) {
+                        runCatching {
+                            json.decodeFromString<SyncedCatalog>(localCatFile.readText())
+                        }.onSuccess { cat ->
+                            for ((id, entry) in cat.books) {
+                                if (cachedForMount[id]?.isMetadataLoaded != true) {
+                                    cachedForMount[id] = entry
+                                }
                             }
                         }
                     }
-                }
-
-                // 3. Recursively list all .m4b files in the Google Drive folder
-                val driveFiles = driveClient.listM4bFilesRecursive(folderId)
-                val provisionalList = driveFiles.map { df ->
-                    val cached = existingById[df.id]
-                    if (cached != null && cached.sizeBytes == df.sizeBytes && cached.isMetadataLoaded) {
-                        hydrateLocalFiles(
-                            cached.copy(
-                                fileName = df.name,
-                                relativePath = df.relativePath,
-                                dateAddedEpochMs = df.dateAddedEpochMs
-                            )
-                        )
-                    } else {
-                        val fb = M4bMetadataParser.fallbackFromFileName(df.name)
-                        hydrateLocalFiles(
-                            AudiobookEntry(
-                                id = df.id,
-                                driveFileId = df.id,
-                                fileName = df.name,
-                                relativePath = df.relativePath,
-                                title = cached?.title ?: fb.title ?: df.name,
-                                author = cached?.author ?: fb.author ?: "Unknown Author",
-                                sizeBytes = df.sizeBytes,
-                                dateAddedEpochMs = df.dateAddedEpochMs,
-                                isMetadataLoaded = false
-                            )
-                        )
-                    }
-                }.toMutableList()
-
-                _books.value = provisionalList.toList()
-
-                // 4. Extract M4B metadata via partial HTTP Range requests for unindexed books
-                val unindexedIndices = provisionalList.indices.filter { !provisionalList[it].isMetadataLoaded }
-                var catalogChanged = unindexedIndices.isNotEmpty() || provisionalList.size != existingById.size
-
-                unindexedIndices.forEachIndexed { stepIdx, listIndex ->
-                    val item = provisionalList[listIndex]
-                    _syncStatus.value = SyncStatus(
-                        isSyncing = true,
-                        message = "Reading M4B tags (${stepIdx + 1}/${unindexedIndices.size}): ${item.fileName}",
-                        completedCount = stepIdx,
-                        totalCount = unindexedIndices.size
-                    )
-
-                    val parsed: ParsedM4bMetadata = runCatching {
-                        val localFile = item.localFilePath?.let(::File)?.takeIf { it.exists() }
-                        val rangeSource = if (localFile != null) {
-                            FileByteRangeSource(localFile)
-                        } else {
-                            driveClient.createRangeSource(item.driveFileId ?: item.id, item.sizeBytes)
+                    val remoteCatRaw = runCatching { driveClient.readAppDataJson(catFileName) }.getOrNull()
+                    if (!remoteCatRaw.isNullOrBlank()) {
+                        runCatching {
+                            json.decodeFromString<SyncedCatalog>(remoteCatRaw)
+                        }.onSuccess { remoteCat ->
+                            for ((id, entry) in remoteCat.books) {
+                                if (cachedForMount[id]?.isMetadataLoaded != true) {
+                                    cachedForMount[id] = entry
+                                }
+                            }
                         }
-                        M4bMetadataParser.parse(rangeSource, item.fileName)
-                    }.getOrElse {
-                        M4bMetadataParser.fallbackFromFileName(item.fileName)
                     }
 
-                    val (coverFile, thumbB64) = cacheCoverArt(item.id, parsed.coverBytes)
-                    val enriched = hydrateLocalFiles(
-                        item.copy(
-                            title = parsed.title ?: item.title,
-                            author = parsed.author ?: item.author,
-                            narrator = parsed.narrator.orEmpty(),
-                            description = parsed.description.orEmpty(),
-                            durationMs = parsed.durationMs,
-                            chapters = parsed.chapters,
-                            coverCacheFileName = coverFile ?: item.coverCacheFileName,
-                            coverBase64Thumb = thumbB64 ?: item.coverBase64Thumb,
-                            isMetadataLoaded = true
+                    val scanResult = runCatching {
+                        when (mount.provider) {
+                            LibraryProvider.GOOGLE_DRIVE ->
+                                driveClient.listM4bFilesRecursive(mount.remoteFolderId)
+                        }
+                    }
+
+                    if (scanResult.isFailure) {
+                        val errText = scanResult.exceptionOrNull()?.localizedMessage
+                            ?: "Unable to access library folder."
+                        mountErrors[mount.id] = errText
+                        // Preserve previously known cached books for this mount so transient failure doesn't wipe them
+                        for ((id, cachedEntry) in cachedForMount) {
+                            if (!assembledBooks.containsKey(id)) {
+                                assembledBooks[id] = hydrateLocalFiles(
+                                    cachedEntry.copy(libraryId = mount.id, provider = mount.provider)
+                                )
+                            }
+                        }
+                        return@forEachIndexed
+                    }
+
+                    mountErrors[mount.id] = null
+                    val remoteFiles = scanResult.getOrThrow()
+
+                    val mountEntries = remoteFiles.map { rf ->
+                        val cached = cachedForMount[rf.id] ?: existingById[rf.id]
+                        if (cached != null && cached.sizeBytes == rf.sizeBytes && cached.isMetadataLoaded) {
+                            hydrateLocalFiles(
+                                cached.copy(
+                                    provider = mount.provider,
+                                    remoteFileId = rf.id,
+                                    driveFileId = rf.id,
+                                    libraryId = mount.id,
+                                    fileName = rf.name,
+                                    relativePath = rf.relativePath,
+                                    dateAddedEpochMs = rf.dateAddedEpochMs
+                                )
+                            )
+                        } else {
+                            val fb = M4bMetadataParser.fallbackFromFileName(rf.name)
+                            hydrateLocalFiles(
+                                AudiobookEntry(
+                                    id = rf.id,
+                                    provider = mount.provider,
+                                    remoteFileId = rf.id,
+                                    driveFileId = rf.id,
+                                    libraryId = mount.id,
+                                    fileName = rf.name,
+                                    relativePath = rf.relativePath,
+                                    title = cached?.title ?: fb.title ?: rf.name,
+                                    author = cached?.author ?: fb.author ?: "Unknown Author",
+                                    sizeBytes = rf.sizeBytes,
+                                    dateAddedEpochMs = rf.dateAddedEpochMs,
+                                    isMetadataLoaded = false
+                                )
+                            )
+                        }
+                    }.toMutableList()
+
+                    // Extract M4B metadata via partial HTTP Range requests for newly discovered files
+                    val unindexedIndices = mountEntries.indices.filter { !mountEntries[it].isMetadataLoaded }
+                    var catalogChanged = unindexedIndices.isNotEmpty() || mountEntries.size != cachedForMount.size
+
+                    unindexedIndices.forEachIndexed { stepIdx, listIndex ->
+                        val item = mountEntries[listIndex]
+                        _syncStatus.value = SyncStatus(
+                            isSyncing = true,
+                            message = "${mount.displayName} (${stepIdx + 1}/${unindexedIndices.size}): ${item.fileName}",
+                            completedCount = stepIdx,
+                            totalCount = unindexedIndices.size
                         )
-                    )
-                    provisionalList[listIndex] = enriched
-                    _books.value = provisionalList.toList()
-                    catalogChanged = true
-                }
 
-                persistCatalogLocally(folderId, provisionalList)
-                if (catalogChanged) {
-                    runCatching {
-                        val localCatRaw = localCatalogFile.readText()
-                        driveClient.writeSyncJson(folderId, CATALOG_JSON_FILENAME, localCatRaw)
+                        val parsed: ParsedM4bMetadata = runCatching {
+                            val localFile = item.localFilePath?.let(::File)?.takeIf { it.exists() }
+                            val rangeSource = if (localFile != null) {
+                                FileByteRangeSource(localFile)
+                            } else {
+                                driveClient.createRangeSource(
+                                    item.effectiveRemoteFileId ?: item.id,
+                                    item.sizeBytes
+                                )
+                            }
+                            M4bMetadataParser.parse(rangeSource, item.fileName)
+                        }.getOrElse {
+                            M4bMetadataParser.fallbackFromFileName(item.fileName)
+                        }
+
+                        val (coverFile, thumbB64) = cacheCoverArt(item.id, parsed.coverBytes)
+                        val enriched = hydrateLocalFiles(
+                            item.copy(
+                                title = parsed.title ?: item.title,
+                                author = parsed.author ?: item.author,
+                                narrator = parsed.narrator.orEmpty(),
+                                description = parsed.description.orEmpty(),
+                                durationMs = parsed.durationMs,
+                                chapters = parsed.chapters,
+                                coverCacheFileName = coverFile ?: item.coverCacheFileName,
+                                coverBase64Thumb = thumbB64 ?: item.coverBase64Thumb,
+                                isMetadataLoaded = true
+                            )
+                        )
+                        mountEntries[listIndex] = enriched
+                        catalogChanged = true
+                    }
+
+                    val encodedCat = persistLibraryCatalogLocally(mount, mountEntries)
+                    if (catalogChanged || remoteCatRaw.isNullOrBlank()) {
+                        runCatching {
+                            driveClient.writeAppDataJson(catFileName, encodedCat)
+                        }
+                    }
+
+                    for (entry in mountEntries) {
+                        if (!assembledBooks.containsKey(entry.id)) {
+                            assembledBooks[entry.id] = entry
+                        }
                     }
                 }
 
+                // 3. Retain any unlinked local-only downloaded books not present in any mounted library
+                for ((id, oldBook) in existingById) {
+                    if (!assembledBooks.containsKey(id)) {
+                        val localFile = oldBook.localFilePath?.let(::File)
+                        if (isBookUnlinked(oldBook) && oldBook.isDownloaded && localFile != null && localFile.exists()) {
+                            assembledBooks[id] = hydrateLocalFiles(oldBook.copy(libraryId = null))
+                        }
+                    }
+                }
+
+                val finalBooks = assembledBooks.values.toList()
+                _books.value = finalBooks
+                persistUnlinkedLocalBooks(finalBooks)
+
+                // Record per-mount sync timestamps & error badges locally
+                val now = System.currentTimeMillis()
+                _playerState.update { current ->
+                    val updatedLibs = current.settings.libraries.map { lib ->
+                        if (mountErrors.containsKey(lib.id)) {
+                            val err = mountErrors[lib.id]
+                            lib.copy(
+                                lastSyncEpochMs = if (err == null) now else lib.lastSyncEpochMs,
+                                lastSyncError = err
+                            )
+                        } else {
+                            lib
+                        }
+                    }
+                    current.copy(settings = current.settings.copy(libraries = updatedLibs))
+                }
+                persistStateLocally()
+                notifyWidgetsChanged()
+
+                val failedCount = mountErrors.values.count { !it.isNullOrBlank() }
+                val firstErr = mountErrors.values.firstOrNull { !it.isNullOrBlank() }
                 _syncStatus.value = SyncStatus(
                     isSyncing = false,
-                    message = "Synced ${provisionalList.size} audiobooks from Google Drive",
-                    completedCount = provisionalList.size,
-                    totalCount = provisionalList.size,
-                    lastSyncEpochMs = System.currentTimeMillis()
+                    message = "Synced ${finalBooks.size} audiobooks across ${libraries.size} librar${if (libraries.size == 1) "y" else "ies"}",
+                    completedCount = finalBooks.size,
+                    totalCount = finalBooks.size,
+                    lastSyncEpochMs = now,
+                    errorMessage = if (failedCount > 0) {
+                        "$failedCount library unavailable: $firstErr"
+                    } else {
+                        null
+                    }
                 )
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 _syncStatus.value = SyncStatus(
                     isSyncing = false,
-                    errorMessage = e.localizedMessage ?: "Google Drive sync failed."
+                    errorMessage = e.localizedMessage ?: "Cloud sync failed."
                 )
             }
         }
@@ -502,27 +893,35 @@ class LibraryRepository(
 
     /**
      * Toggles whether a local copy of [book] is stored on this device.
-     * Turning OFF deletes ONLY the local cached `.m4b` file; the Google Drive file is untouched.
+     * Turning OFF deletes ONLY the local cached `.m4b` file; remote cloud files are never modified.
+     * If [book] is unlinked from all mounted libraries, turning OFF removes the unlinked book entry.
      */
     fun setBookLocalStorage(book: AudiobookEntry, storeLocally: Boolean) {
         if (storeLocally) {
-            if (book.isDownloaded || activeDownloads.containsKey(book.id)) return
+            if (book.isDownloaded || activeDownloads.containsKey(book.id) || isBookUnlinked(book)) return
             val job = scope.launch {
                 try {
                     _downloadProgress.update { it + (book.id to 0.01f) }
                     val destFile = localAudioFileFor(book.id)
 
-                    val driveId = book.driveFileId ?: return@launch
-                    driveClient.downloadM4bFile(
-                        fileId = driveId,
-                        destFile = destFile,
-                        expectedBytes = book.sizeBytes
-                    ) { downloaded, total ->
-                        val frac = if (total > 0) (downloaded.toFloat() / total.toFloat()).coerceIn(0.01f, 0.99f) else 0.5f
-                        _downloadProgress.update { it + (book.id to frac) }
+                    val remoteId = book.effectiveRemoteFileId ?: return@launch
+                    when (book.provider) {
+                        LibraryProvider.GOOGLE_DRIVE -> {
+                            driveClient.downloadM4bFile(
+                                fileId = remoteId,
+                                destFile = destFile,
+                                expectedBytes = book.sizeBytes
+                            ) { downloaded, total ->
+                                val frac = if (total > 0) {
+                                    (downloaded.toFloat() / total.toFloat()).coerceIn(0.01f, 0.99f)
+                                } else {
+                                    0.5f
+                                }
+                                _downloadProgress.update { it + (book.id to frac) }
+                            }
+                        }
                     }
 
-                    // Always extract full-resolution cover art (& metadata if missing) from the downloaded .m4b
                     val needsFullCover = !fullCoverFileFor(book.id).exists()
                     val updatedBook = if (!book.isMetadataLoaded || book.durationMs <= 0L || needsFullCover) {
                         val parsed = M4bMetadataParser.parse(FileByteRangeSource(destFile), book.fileName)
@@ -549,10 +948,20 @@ class LibraryRepository(
                     }
 
                     _books.update { list ->
-                        list.map { if (it.id == book.id) updatedBook else it }
+                        list.map { cur ->
+                            if (cur.id == book.id) {
+                                // Preserve latest libraryId in case library was removed mid-download
+                                updatedBook.copy(libraryId = cur.libraryId)
+                            } else {
+                                cur
+                            }
+                        }
                     }
+                    persistUnlinkedLocalBooks(_books.value)
                     if (_playerState.value.settings.lastActiveBookId == null) {
                         updateSettings { it.copy(lastActiveBookId = book.id) }
+                    } else {
+                        notifyWidgetsChanged()
                     }
                 } catch (e: Exception) {
                     if (e !is CancellationException) {
@@ -567,7 +976,6 @@ class LibraryRepository(
             }
             activeDownloads[book.id] = job
         } else {
-            // Cancel in-progress download if active, or delete ONLY the local copy
             activeDownloads.remove(book.id)?.cancel()
             _downloadProgress.update { it - book.id }
             scope.launch {
@@ -575,11 +983,21 @@ class LibraryRepository(
                 if (localFile.exists()) {
                     localFile.delete()
                 }
-                _books.update { list ->
-                    list.map {
-                        if (it.id == book.id) it.copy(isDownloaded = false, localFilePath = null) else it
+                val unlinked = isBookUnlinked(book)
+                if (unlinked) {
+                    // Remove unlinked book entry since it no longer exists locally or in any mounted library
+                    fullCoverFileFor(book.id).takeIf { it.exists() }?.delete()
+                    thumbCoverFileFor(book.id).takeIf { it.exists() }?.delete()
+                    _books.update { list -> list.filterNot { it.id == book.id } }
+                    persistUnlinkedLocalBooks(_books.value)
+                } else {
+                    _books.update { list ->
+                        list.map {
+                            if (it.id == book.id) it.copy(isDownloaded = false, localFilePath = null) else it
+                        }
                     }
                 }
+                notifyWidgetsChanged()
             }
         }
     }
@@ -596,11 +1014,9 @@ class LibraryRepository(
     private fun cacheCoverArt(bookId: String, coverBytes: ByteArray?): Pair<String?, String?> {
         if (coverBytes == null || coverBytes.isEmpty()) return null to null
         return try {
-            // Save untouched original full-resolution M4B cover bytes (e.g. 600x600+) for crisp Player display
             val fullFile = fullCoverFileFor(bookId)
             fullFile.writeBytes(coverBytes)
 
-            // Also save a compact 160x160 JPEG thumbnail strictly for remote catalog JSON sync
             val decoded = BitmapFactory.decodeByteArray(coverBytes, 0, coverBytes.size)
             val thumbB64 = if (decoded != null) {
                 val scaled = Bitmap.createScaledBitmap(decoded, 160, 160, true)

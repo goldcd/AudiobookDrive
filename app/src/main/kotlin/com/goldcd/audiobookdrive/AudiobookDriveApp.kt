@@ -4,6 +4,7 @@ import android.app.Application
 import com.goldcd.audiobookdrive.data.LibraryRepository
 import com.goldcd.audiobookdrive.drive.GoogleAuthManager
 import com.goldcd.audiobookdrive.drive.GoogleDriveClient
+import com.goldcd.audiobookdrive.widget.AudiobookWidgetUpdater
 
 class AudiobookDriveApp : Application() {
 
@@ -20,6 +21,10 @@ class AudiobookDriveApp : Application() {
         super.onCreate()
         authManager = GoogleAuthManager(this)
         driveClient = GoogleDriveClient(authManager)
-        repository = LibraryRepository(this, authManager, driveClient)
+        repository = LibraryRepository(this, authManager, driveClient).also { repo ->
+            repo.onExternalWidgetRefreshRequested = {
+                AudiobookWidgetUpdater.requestUpdate(this@AudiobookDriveApp)
+            }
+        }
     }
 }

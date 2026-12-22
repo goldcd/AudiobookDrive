@@ -3,18 +3,25 @@ package com.goldcd.audiobookdrive.playback
 import android.app.PendingIntent
 import android.content.Intent
 import android.net.Uri
+import android.os.Bundle
+import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.CommandButton
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
-import com.goldcd.audiobookdrive.MainActivity
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
+import androidx.media3.session.SessionResult
 import com.goldcd.audiobookdrive.AudiobookDriveApp
+import com.goldcd.audiobookdrive.MainActivity
 import com.goldcd.audiobookdrive.data.LibraryRepository
 import com.goldcd.audiobookdrive.model.AudiobookEntry
 import com.google.common.collect.ImmutableList
@@ -26,15 +33,44 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.guava.future
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 
+data class LiveServicePlaybackSnapshot(
+    val isServiceActive: Boolean = false,
+    val activeBookId: String? = null,
+    val isPlaying: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L
+)
+
+object PlaybackLiveRegistry {
+    private val _snapshot = MutableStateFlow(LiveServicePlaybackSnapshot())
+    val snapshot: StateFlow<LiveServicePlaybackSnapshot> = _snapshot.asStateFlow()
+
+    fun update(snapshot: LiveServicePlaybackSnapshot) {
+        _snapshot.value = snapshot
+    }
+
+    fun clear() {
+        _snapshot.value = LiveServicePlaybackSnapshot(isServiceActive = false)
+    }
+}
+
 /**
  * Foreground Media3 MediaLibraryService providing:
  * - Background M4B audio playback with CONTENT_TYPE_SPEECH (auto-pauses for GPS voice prompts in cars!)
- * - Lock screen, notification shade, and headset button controls
- * - Android Auto browse tree ("Continue Listening" and "Downloaded Books")
+ * - Lock screen, notification shade, home screen widget, and headset button controls
+ * - Android Auto browse tree ("Continue Listening" and "Downloaded Books"), search, custom skip buttons,
+ *   cross-process `content://` cover artwork URIs, and cold-start `onPlaybackResumption`
  * - Smart Auto-Rewind on resume after pauses and continuous JSON listening position persistence
  */
 class PlaybackService : MediaLibraryService() {
@@ -43,6 +79,19 @@ class PlaybackService : MediaLibraryService() {
         private const val NODE_ROOT = "audiobookdrive_root"
         private const val NODE_CONTINUE = "audiobookdrive_continue"
         private const val NODE_DOWNLOADED = "audiobookdrive_downloaded"
+
+        // Android Auto content-style constants
+        private const val EXTRA_CONTENT_STYLE_SUPPORTED = "android.media.browse.CONTENT_STYLE_SUPPORTED"
+        private const val EXTRA_CONTENT_STYLE_BROWSABLE_HINT = "android.media.browse.CONTENT_STYLE_BROWSABLE_HINT"
+        private const val EXTRA_CONTENT_STYLE_PLAYABLE_HINT = "android.media.browse.CONTENT_STYLE_PLAYABLE_HINT"
+        private const val CONTENT_STYLE_LIST_ITEM_HINT_VALUE = 1
+
+        // Custom SessionCommands shared by Android Auto custom buttons & Home Screen Glance Widgets
+        const val CMD_WIDGET_TOGGLE_PLAY = "com.goldcd.audiobookdrive.CMD_WIDGET_TOGGLE_PLAY"
+        const val CMD_SKIP_BACK = "com.goldcd.audiobookdrive.CMD_SKIP_BACK"
+        const val CMD_SKIP_FORWARD = "com.goldcd.audiobookdrive.CMD_SKIP_FORWARD"
+        const val CMD_PREV_CHAPTER = "com.goldcd.audiobookdrive.CMD_PREV_CHAPTER"
+        const val CMD_NEXT_CHAPTER = "com.goldcd.audiobookdrive.CMD_NEXT_CHAPTER"
 
         fun computeSmartRewindMs(pausedDurationMs: Long): Long {
             return when {
@@ -63,6 +112,7 @@ class PlaybackService : MediaLibraryService() {
     private val repository: LibraryRepository
         get() = (application as AudiobookDriveApp).repository
 
+    @OptIn(UnstableApi::class)
     override fun onCreate() {
         super.onCreate()
 
@@ -71,11 +121,12 @@ class PlaybackService : MediaLibraryService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
             .build()
 
+        val initialSettings = repository.playerState.value.settings
         player = ExoPlayer.Builder(this)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
-            .setSeekBackIncrementMs(30_000L)
-            .setSeekForwardIncrementMs(30_000L)
+            .setSeekBackIncrementMs(initialSettings.skipBackSec * 1_000L)
+            .setSeekForwardIncrementMs(initialSettings.skipForwardSec * 1_000L)
             .build()
 
         player.addListener(object : Player.Listener {
@@ -88,6 +139,7 @@ class PlaybackService : MediaLibraryService() {
                     stopPeriodicPositionPersistence()
                     saveCurrentPosition(immediateRemoteSync = true)
                 }
+                publishLiveSnapshotAndRefreshWidgets()
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -99,12 +151,22 @@ class PlaybackService : MediaLibraryService() {
                 if (player.playbackParameters.speed != targetSpeed) {
                     player.playbackParameters = PlaybackParameters(targetSpeed)
                 }
+                publishLiveSnapshotAndRefreshWidgets()
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                publishLiveSnapshotAndRefreshWidgets()
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
                     saveCurrentPosition(immediateRemoteSync = true)
                 }
+                publishLiveSnapshotAndRefreshWidgets()
             }
         })
 
@@ -119,7 +181,68 @@ class PlaybackService : MediaLibraryService() {
 
         mediaLibrarySession = MediaLibrarySession.Builder(this, player, LibrarySessionCallback())
             .setSessionActivity(sessionActivityIntent)
+            .setCustomLayout(buildCarCustomButtons())
             .build()
+
+        observeRepositoryChangesForAutoAndWidgets()
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun buildCarCustomButtons(): List<CommandButton> {
+        val settings = repository.playerState.value.settings
+        val skipBackBtn = CommandButton.Builder(CommandButton.ICON_SKIP_BACK)
+            .setDisplayName("Rewind ${settings.skipBackSec}s")
+            .setSessionCommand(SessionCommand(CMD_SKIP_BACK, Bundle.EMPTY))
+            .build()
+        val skipFwdBtn = CommandButton.Builder(CommandButton.ICON_SKIP_FORWARD)
+            .setDisplayName("Forward ${settings.skipForwardSec}s")
+            .setSessionCommand(SessionCommand(CMD_SKIP_FORWARD, Bundle.EMPTY))
+            .build()
+        return listOf(skipBackBtn, skipFwdBtn)
+    }
+
+    private fun observeRepositoryChangesForAutoAndWidgets() {
+        // Notify Android Auto whenever the set of downloaded books changes (including after cold-start load!)
+        serviceScope.launch {
+            repository.awaitInitialLoad()
+            repository.books
+                .map { list -> list.filter { it.isDownloaded }.map { it.id to it.coverCacheFileName } }
+                .distinctUntilChanged()
+                .collectLatest { downloadedPairs ->
+                    val count = downloadedPairs.size
+                    mediaLibrarySession?.notifyChildrenChanged(NODE_ROOT, 2, null)
+                    mediaLibrarySession?.notifyChildrenChanged(NODE_CONTINUE, count, null)
+                    mediaLibrarySession?.notifyChildrenChanged(NODE_DOWNLOADED, count, null)
+                }
+        }
+
+        // Keep Android Auto custom skip button labels synced with user skip interval preferences
+        serviceScope.launch {
+            repository.playerState
+                .map { it.settings.skipBackSec to it.settings.skipForwardSec }
+                .distinctUntilChanged()
+                .collectLatest {
+                    mediaLibrarySession?.setCustomLayout(buildCarCustomButtons())
+                }
+        }
+    }
+
+    private fun publishLiveSnapshotAndRefreshWidgets() {
+        val currentId = player.currentMediaItem?.mediaId
+        val book = currentId?.let { id -> repository.books.value.firstOrNull { it.id == id } }
+        val dur = player.duration.takeIf { it > 0 } ?: book?.durationMs ?: 0L
+        val effectivelyPlaying = player.isPlaying ||
+            (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
+        PlaybackLiveRegistry.update(
+            LiveServicePlaybackSnapshot(
+                isServiceActive = currentId != null,
+                activeBookId = currentId,
+                isPlaying = effectivelyPlaying,
+                positionMs = player.currentPosition.coerceAtLeast(0L),
+                durationMs = dur
+            )
+        )
+        repository.onExternalWidgetRefreshRequested?.invoke()
     }
 
     private fun applySmartRewindOnResumeIfNeeded() {
@@ -138,10 +261,16 @@ class PlaybackService : MediaLibraryService() {
     private fun startPeriodicPositionPersistence() {
         positionSaveJob?.cancel()
         positionSaveJob = serviceScope.launch {
+            var tick = 0
             while (isActive) {
                 delay(4_000L)
                 if (player.isPlaying) {
                     saveCurrentPosition(immediateRemoteSync = false)
+                    tick++
+                    // Refresh home screen widget progress periodically (~every 20s) without battery drain
+                    if (tick % 5 == 0) {
+                        publishLiveSnapshotAndRefreshWidgets()
+                    }
                 }
             }
         }
@@ -183,6 +312,8 @@ class PlaybackService : MediaLibraryService() {
     override fun onDestroy() {
         saveCurrentPosition(immediateRemoteSync = true)
         stopPeriodicPositionPersistence()
+        PlaybackLiveRegistry.clear()
+        repository.onExternalWidgetRefreshRequested?.invoke()
         mediaLibrarySession?.run {
             player.release()
             release()
@@ -192,6 +323,59 @@ class PlaybackService : MediaLibraryService() {
         super.onDestroy()
     }
 
+    private fun pickDefaultResumptionBook(): AudiobookEntry? {
+        val downloaded = repository.books.value.filter {
+            it.isDownloaded && !it.localFilePath.isNullOrBlank() && File(it.localFilePath).exists()
+        }
+        if (downloaded.isEmpty()) return null
+        val state = repository.playerState.value
+        val preferredId = state.settings.lastActiveBookId
+        return downloaded.firstOrNull { it.id == preferredId }
+            ?: downloaded.maxByOrNull { state.bookStates[it.id]?.lastPlayedEpochMs ?: it.dateAddedEpochMs }
+            ?: downloaded.first()
+    }
+
+    private fun computeStartPositionForBook(book: AudiobookEntry, applyColdSmartRewind: Boolean): Long {
+        val saved = repository.playerState.value.bookStates[book.id]
+        val rawPos = saved?.positionMs?.let { pos ->
+            if (saved.isCompleted && pos >= (book.durationMs - 5_000L).coerceAtLeast(1L)) 0L else pos
+        } ?: 0L
+        val rewind = if (
+            applyColdSmartRewind &&
+            repository.playerState.value.settings.smartRewindEnabled &&
+            (saved?.lastPlayedEpochMs ?: 0L) > 0L
+        ) {
+            computeSmartRewindMs(System.currentTimeMillis() - saved!!.lastPlayedEpochMs)
+        } else {
+            0L
+        }
+        return (rawPos - rewind).coerceAtLeast(0L)
+    }
+
+    private fun ensureActiveBookLoadedInPlayer(applyColdSmartRewind: Boolean): AudiobookEntry? {
+        val existingId = player.currentMediaItem?.mediaId
+        if (existingId != null && player.playbackState != Player.STATE_IDLE) {
+            return repository.books.value.firstOrNull { it.id == existingId }
+        }
+        val candidate = pickDefaultResumptionBook() ?: return null
+        val startPos = computeStartPositionForBook(candidate, applyColdSmartRewind)
+        val savedSpeed = repository.playerState.value.bookStates[candidate.id]?.playbackSpeed
+            ?: repository.playerState.value.settings.defaultPlaybackSpeed
+
+        player.setMediaItem(buildPlayableMediaItem(candidate), startPos)
+        player.playbackParameters = PlaybackParameters(savedSpeed)
+        player.prepare()
+        return candidate
+    }
+
+    private fun seekWithinLoadedBook(targetPosMs: Long, book: AudiobookEntry) {
+        val totalDur = player.duration.takeIf { it > 0 } ?: book.durationMs
+        val clamped = if (totalDur > 0) targetPosMs.coerceIn(0L, totalDur) else targetPosMs.coerceAtLeast(0L)
+        player.seekTo(clamped)
+        saveCurrentPosition(immediateRemoteSync = true)
+        publishLiveSnapshotAndRefreshWidgets()
+    }
+
     private fun buildPlayableMediaItem(book: AudiobookEntry): MediaItem {
         val localFile = book.localFilePath?.let(::File)
         val uri = if (localFile != null && localFile.exists()) {
@@ -199,7 +383,8 @@ class PlaybackService : MediaLibraryService() {
         } else {
             Uri.EMPTY
         }
-        val coverUri = repository.getCoverFile(book)?.let { Uri.fromFile(it) }
+        // Use cross-process content:// URI so Android Auto & Lock Screen can read cover art!
+        val coverUri = CoverArtContentProvider.uriForFile(this, repository.getCoverFile(book))
         val currentChap = book.chapterAt(
             repository.playerState.value.bookStates[book.id]?.positionMs ?: 0L
         )
@@ -236,17 +421,137 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /**
-     * Exposes downloaded audiobooks to Android Auto and external MediaBrowser clients.
+     * Exposes downloaded audiobooks, search, custom skip commands, and cold-start resumption
+     * to Android Auto, Bluetooth headsets, and Jetpack Glance Home Screen Widgets.
      */
     private inner class LibrarySessionCallback : MediaLibrarySession.Callback {
+
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): MediaSession.ConnectionResult {
+            val base = super.onConnect(session, controller)
+            val sessionCommands = base.availableSessionCommands.buildUpon()
+                .add(SessionCommand(CMD_WIDGET_TOGGLE_PLAY, Bundle.EMPTY))
+                .add(SessionCommand(CMD_SKIP_BACK, Bundle.EMPTY))
+                .add(SessionCommand(CMD_SKIP_FORWARD, Bundle.EMPTY))
+                .add(SessionCommand(CMD_PREV_CHAPTER, Bundle.EMPTY))
+                .add(SessionCommand(CMD_NEXT_CHAPTER, Bundle.EMPTY))
+                .build()
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(sessionCommands)
+                .setAvailablePlayerCommands(base.availablePlayerCommands)
+                .build()
+        }
+
+        override fun onCustomCommand(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            customCommand: SessionCommand,
+            args: Bundle
+        ): ListenableFuture<SessionResult> = serviceScope.future {
+            repository.awaitInitialLoad()
+            val settings = repository.playerState.value.settings
+            when (customCommand.customAction) {
+                CMD_WIDGET_TOGGLE_PLAY -> {
+                    if (player.isPlaying) {
+                        player.pause()
+                    } else {
+                        val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = true)
+                            ?: return@future SessionResult(SessionError.ERROR_BAD_VALUE)
+                        if (player.playbackState == Player.STATE_ENDED) {
+                            player.seekTo(0L)
+                        }
+                        player.volume = 1.0f
+                        player.play()
+                        repository.updateSettings { it.copy(lastActiveBookId = book.id) }
+                    }
+                    publishLiveSnapshotAndRefreshWidgets()
+                    SessionResult(SessionResult.RESULT_SUCCESS)
+                }
+
+                CMD_SKIP_BACK -> {
+                    val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = false)
+                        ?: return@future SessionResult(SessionError.ERROR_BAD_VALUE)
+                    seekWithinLoadedBook(player.currentPosition - settings.skipBackSec * 1_000L, book)
+                    SessionResult(SessionResult.RESULT_SUCCESS)
+                }
+
+                CMD_SKIP_FORWARD -> {
+                    val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = false)
+                        ?: return@future SessionResult(SessionError.ERROR_BAD_VALUE)
+                    seekWithinLoadedBook(player.currentPosition + settings.skipForwardSec * 1_000L, book)
+                    SessionResult(SessionResult.RESULT_SUCCESS)
+                }
+
+                CMD_PREV_CHAPTER -> {
+                    val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = false)
+                        ?: return@future SessionResult(SessionError.ERROR_BAD_VALUE)
+                    val chapters = book.chapters
+                    if (chapters.isEmpty()) {
+                        seekWithinLoadedBook(0L, book)
+                    } else {
+                        val pos = player.currentPosition
+                        val cur = book.chapterAt(pos) ?: chapters.first()
+                        val target = if (pos - cur.startMs > 4_000L || cur.index <= 0) {
+                            cur.startMs
+                        } else {
+                            chapters.getOrElse(cur.index - 1) { chapters.first() }.startMs
+                        }
+                        seekWithinLoadedBook(target, book)
+                    }
+                    SessionResult(SessionResult.RESULT_SUCCESS)
+                }
+
+                CMD_NEXT_CHAPTER -> {
+                    val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = false)
+                        ?: return@future SessionResult(SessionError.ERROR_BAD_VALUE)
+                    val chapters = book.chapters
+                    if (chapters.isNotEmpty()) {
+                        val cur = book.chapterAt(player.currentPosition) ?: chapters.first()
+                        val next = chapters.getOrNull(cur.index + 1)
+                        if (next != null) {
+                            seekWithinLoadedBook(next.startMs, book)
+                        }
+                    }
+                    SessionResult(SessionResult.RESULT_SUCCESS)
+                }
+
+                else -> SessionResult(SessionError.ERROR_NOT_SUPPORTED)
+            }
+        }
+
+        @OptIn(UnstableApi::class)
+        override fun onPlaybackResumption(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = serviceScope.future {
+            repository.awaitInitialLoad()
+            val candidate = pickDefaultResumptionBook()
+                ?: throw IllegalStateException("No downloaded audiobooks available for playback resumption.")
+            val startPos = computeStartPositionForBook(candidate, applyColdSmartRewind = true)
+            MediaSession.MediaItemsWithStartPosition(
+                listOf(buildPlayableMediaItem(candidate)),
+                0,
+                startPos
+            )
+        }
 
         override fun onGetLibraryRoot(
             session: MediaLibrarySession,
             browser: MediaSession.ControllerInfo,
             params: LibraryParams?
         ): ListenableFuture<LibraryResult<MediaItem>> {
+            val rootExtras = Bundle().apply {
+                putBoolean(EXTRA_CONTENT_STYLE_SUPPORTED, true)
+                putInt(EXTRA_CONTENT_STYLE_BROWSABLE_HINT, CONTENT_STYLE_LIST_ITEM_HINT_VALUE)
+                putInt(EXTRA_CONTENT_STYLE_PLAYABLE_HINT, CONTENT_STYLE_LIST_ITEM_HINT_VALUE)
+            }
+            val outParams = LibraryParams.Builder()
+                .setExtras(rootExtras)
+                .build()
             val root = buildFolderItem(NODE_ROOT, "Audiobook Drive", MediaMetadata.MEDIA_TYPE_FOLDER_AUDIO_BOOKS)
-            return Futures.immediateFuture(LibraryResult.ofItem(root, params))
+            return Futures.immediateFuture(LibraryResult.ofItem(root, outParams))
         }
 
         override fun onGetChildren(
@@ -256,7 +561,8 @@ class PlaybackService : MediaLibraryService() {
             page: Int,
             pageSize: Int,
             params: LibraryParams?
-        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = serviceScope.future {
+            repository.awaitInitialLoad()
             val downloaded = repository.books.value.filter { it.isDownloaded && it.localFilePath != null }
             val bookStates = repository.playerState.value.bookStates
 
@@ -277,33 +583,69 @@ class PlaybackService : MediaLibraryService() {
                 }
                 else -> emptyList()
             }
-            return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(items), params))
+            LibraryResult.ofItemList(ImmutableList.copyOf(items), params)
         }
 
         override fun onGetItem(
             session: MediaLibrarySession,
             browser: MediaSession.ControllerInfo,
             mediaId: String
-        ): ListenableFuture<LibraryResult<MediaItem>> {
+        ): ListenableFuture<LibraryResult<MediaItem>> = serviceScope.future {
+            repository.awaitInitialLoad()
             val book = repository.books.value.firstOrNull { it.id == mediaId && it.isDownloaded }
-                ?: return Futures.immediateFuture(LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE))
-            return Futures.immediateFuture(LibraryResult.ofItem(buildPlayableMediaItem(book), null))
+                ?: return@future LibraryResult.ofError(SessionError.ERROR_BAD_VALUE)
+            LibraryResult.ofItem(buildPlayableMediaItem(book), null)
+        }
+
+        override fun onSearch(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            query: String,
+            params: LibraryParams?
+        ): ListenableFuture<LibraryResult<Void>> = serviceScope.future {
+            repository.awaitInitialLoad()
+            val matches = searchDownloadedBooks(query)
+            session.notifySearchResultChanged(browser, query, matches.size, params)
+            LibraryResult.ofVoid(params)
+        }
+
+        override fun onGetSearchResult(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            query: String,
+            page: Int,
+            pageSize: Int,
+            params: LibraryParams?
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = serviceScope.future {
+            repository.awaitInitialLoad()
+            val items = searchDownloadedBooks(query).map { buildPlayableMediaItem(it) }
+            LibraryResult.ofItemList(ImmutableList.copyOf(items), params)
+        }
+
+        private fun searchDownloadedBooks(query: String): List<AudiobookEntry> {
+            val q = query.trim().lowercase()
+            val downloaded = repository.books.value.filter { it.isDownloaded && it.localFilePath != null }
+            if (q.isEmpty()) return downloaded
+            return downloaded.filter { b ->
+                b.title.lowercase().contains(q) ||
+                    b.author.lowercase().contains(q) ||
+                    b.narrator.lowercase().contains(q)
+            }
         }
 
         override fun onAddMediaItems(
             mediaSession: MediaSession,
             controller: MediaSession.ControllerInfo,
             mediaItems: MutableList<MediaItem>
-        ): ListenableFuture<MutableList<MediaItem>> {
-            val resolved = mediaItems.mapNotNull { item ->
+        ): ListenableFuture<MutableList<MediaItem>> = serviceScope.future {
+            repository.awaitInitialLoad()
+            mediaItems.mapNotNull { item ->
                 if (item.localConfiguration?.uri != null && item.localConfiguration?.uri != Uri.EMPTY) {
                     item
                 } else {
-                    repository.books.value.firstOrNull { it.id == item.mediaId && it.isDownloaded }
-                        ?.let { buildPlayableMediaItem(it) }
+                    resolveMediaItemByIdOrSearchQuery(item)
                 }
             }.toMutableList()
-            return Futures.immediateFuture(resolved)
         }
 
         override fun onSetMediaItems(
@@ -312,38 +654,48 @@ class PlaybackService : MediaLibraryService() {
             mediaItems: MutableList<MediaItem>,
             startIndex: Int,
             startPositionMs: Long
-        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = serviceScope.future {
+            repository.awaitInitialLoad()
             val resolved = mediaItems.mapNotNull { item ->
                 if (item.localConfiguration?.uri != null && item.localConfiguration?.uri != Uri.EMPTY) {
                     item
                 } else {
-                    repository.books.value.firstOrNull { it.id == item.mediaId && it.isDownloaded }
-                        ?.let { buildPlayableMediaItem(it) }
+                    resolveMediaItemByIdOrSearchQuery(item)
                 }
+            }.ifEmpty {
+                // Voice assistant "Play audiobooks" with empty query -> resume last active book
+                pickDefaultResumptionBook()?.let { listOf(buildPlayableMediaItem(it)) }.orEmpty()
             }
-            val firstId = resolved.firstOrNull()?.mediaId
+
+            val firstBook = resolved.firstOrNull()?.mediaId?.let { id ->
+                repository.books.value.firstOrNull { it.id == id }
+            }
             val effectiveStartPos = if (startPositionMs != C.TIME_UNSET && startPositionMs > 0L) {
                 startPositionMs
-            } else if (firstId != null) {
-                val saved = repository.playerState.value.bookStates[firstId]
-                val rawPos = saved?.positionMs ?: 0L
-                val rewind = if (repository.playerState.value.settings.smartRewindEnabled && (saved?.lastPlayedEpochMs ?: 0L) > 0L) {
-                    computeSmartRewindMs(System.currentTimeMillis() - saved!!.lastPlayedEpochMs)
-                } else {
-                    0L
-                }
-                (rawPos - rewind).coerceAtLeast(0L)
+            } else if (firstBook != null) {
+                computeStartPositionForBook(firstBook, applyColdSmartRewind = true)
             } else {
                 0L
             }
 
-            return Futures.immediateFuture(
-                MediaSession.MediaItemsWithStartPosition(
-                    resolved,
-                    startIndex.coerceAtLeast(0),
-                    effectiveStartPos
-                )
+            MediaSession.MediaItemsWithStartPosition(
+                resolved,
+                startIndex.coerceAtLeast(0),
+                effectiveStartPos
             )
+        }
+
+        private fun resolveMediaItemByIdOrSearchQuery(item: MediaItem): MediaItem? {
+            if (item.mediaId.isNotBlank()) {
+                repository.books.value.firstOrNull { it.id == item.mediaId && it.isDownloaded }
+                    ?.let { return buildPlayableMediaItem(it) }
+            }
+            val searchQuery = item.requestMetadata.searchQuery
+            if (!searchQuery.isNullOrBlank()) {
+                searchDownloadedBooks(searchQuery).firstOrNull()
+                    ?.let { return buildPlayableMediaItem(it) }
+            }
+            return null
         }
     }
 }

@@ -447,7 +447,7 @@ fun PlayerScreen(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                // 4. Primary Audible-Style Transport Controls
+                // 4. Primary Playback Transport Controls
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly,
@@ -853,7 +853,7 @@ private fun EmptyPlayerWelcomeState(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Connect your Google Drive M4B audiobook folder (or create a new one) to sync your catalog and track listening positions across devices.",
+                        text = "Add a Google Drive audiobook folder (from My Drive or Shared with me) to browse your catalog and sync listening progress privately across devices.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
@@ -865,7 +865,7 @@ private fun EmptyPlayerWelcomeState(
                     ) {
                         Icon(Icons.Default.Cloud, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Select or Create Google Drive Folder")
+                        Text("Add Google Drive Library")
                     }
                 } else {
                     Text(

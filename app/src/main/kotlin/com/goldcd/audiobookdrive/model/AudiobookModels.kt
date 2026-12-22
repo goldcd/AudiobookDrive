@@ -4,6 +4,63 @@ import kotlinx.serialization.Serializable
 import kotlin.math.roundToInt
 
 @Serializable
+enum class LibraryProvider(val label: String) {
+    GOOGLE_DRIVE("Google Drive")
+    // Future cloud providers (e.g. DROPBOX, ONEDRIVE, WEBDAV) plug in here
+}
+
+object LibraryColorPalette {
+    const val OCEAN_BLUE: Long = 0xFF3B82F6L
+    const val EMERALD: Long = 0xFF10B981L
+    const val AMBER: Long = 0xFFF59E0BL
+    const val VIOLET: Long = 0xFF8B5CF6L
+    const val ROSE: Long = 0xFFF43F5EL
+    const val TEAL: Long = 0xFF14B8A6L
+    const val CORAL: Long = 0xFFF97316L
+    const val INDIGO: Long = 0xFF6366F1L
+
+    val presets: List<Pair<String, Long>> = listOf(
+        "Blue" to OCEAN_BLUE,
+        "Emerald" to EMERALD,
+        "Amber" to AMBER,
+        "Violet" to VIOLET,
+        "Rose" to ROSE,
+        "Teal" to TEAL,
+        "Coral" to CORAL,
+        "Indigo" to INDIGO
+    )
+
+    val DEFAULT_COLOR: Long = OCEAN_BLUE
+
+    fun pickNextColor(existingColors: Collection<Long>): Long {
+        val used = existingColors.toSet()
+        return presets.firstOrNull { it.second !in used }?.second
+            ?: presets[existingColors.size % presets.size].second
+    }
+}
+
+@Serializable
+data class LibraryMount(
+    val id: String,
+    val provider: LibraryProvider = LibraryProvider.GOOGLE_DRIVE,
+    val remoteFolderId: String,
+    val displayName: String,
+    val colorArgb: Long = LibraryColorPalette.DEFAULT_COLOR,
+    val folderPath: String = "",
+    val ownerName: String? = null,
+    val ownerEmail: String? = null,
+    val isSharedWithMe: Boolean = false,
+    val addedAtEpochMs: Long = 0L,
+    val lastSyncEpochMs: Long = 0L,
+    val lastSyncError: String? = null
+) {
+    companion object {
+        fun buildId(provider: LibraryProvider, remoteFolderId: String): String =
+            "${provider.name.lowercase()}_$remoteFolderId"
+    }
+}
+
+@Serializable
 data class ChapterInfo(
     val index: Int,
     val title: String,
@@ -16,7 +73,10 @@ data class ChapterInfo(
 @Serializable
 data class AudiobookEntry(
     val id: String,
-    val driveFileId: String? = null,
+    val provider: LibraryProvider = LibraryProvider.GOOGLE_DRIVE,
+    val remoteFileId: String? = null,
+    val driveFileId: String? = null, // retained for v1 catalog JSON compatibility
+    val libraryId: String? = null,   // null when source library was removed (local-only book)
     val fileName: String,
     val relativePath: String,
     val title: String,
@@ -33,6 +93,9 @@ data class AudiobookEntry(
     val localFilePath: String? = null,
     val isMetadataLoaded: Boolean = false
 ) {
+    val effectiveRemoteFileId: String?
+        get() = remoteFileId ?: driveFileId
+
     fun chapterAt(positionMs: Long): ChapterInfo? {
         if (chapters.isEmpty()) return null
         val clamped = positionMs.coerceAtLeast(0L)
@@ -86,10 +149,12 @@ enum class LibrarySourceMode {
 
 @Serializable
 data class AppSettings(
+    val libraries: List<LibraryMount> = emptyList(),
+    // Legacy v1 single-folder fields retained strictly for automatic migration
     val sourceMode: LibrarySourceMode = LibrarySourceMode.UNCONFIGURED,
-    val theme: ThemePreference = ThemePreference.SYSTEM,
     val driveFolderId: String? = null,
     val driveFolderName: String? = null,
+    val theme: ThemePreference = ThemePreference.SYSTEM,
     val accountEmail: String? = null,
     val skipForwardSec: Int = 30,
     val skipBackSec: Int = 30,
@@ -100,19 +165,58 @@ data class AppSettings(
     val sortAscending: Boolean = false,
     val lastActiveBookId: String? = null,
     val settingsUpdatedEpochMs: Long = 0L
-)
+) {
+    val hasConfiguredLibraries: Boolean
+        get() = libraries.isNotEmpty()
+
+    /**
+     * Automatically migrates v1 single-folder settings into the unified multi-library list.
+     */
+    fun migratedIfNeeded(): AppSettings {
+        if (libraries.isEmpty() && !driveFolderId.isNullOrBlank()) {
+            val migratedMount = LibraryMount(
+                id = LibraryMount.buildId(LibraryProvider.GOOGLE_DRIVE, driveFolderId),
+                provider = LibraryProvider.GOOGLE_DRIVE,
+                remoteFolderId = driveFolderId,
+                displayName = driveFolderName?.takeIf { it.isNotBlank() } ?: "My Audiobooks",
+                colorArgb = LibraryColorPalette.DEFAULT_COLOR,
+                folderPath = driveFolderName.orEmpty(),
+                ownerEmail = accountEmail,
+                isSharedWithMe = false,
+                addedAtEpochMs = settingsUpdatedEpochMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+            )
+            return copy(
+                libraries = listOf(migratedMount),
+                sourceMode = LibrarySourceMode.GOOGLE_DRIVE,
+                driveFolderId = null,
+                driveFolderName = null
+            )
+        }
+        return this
+    }
+}
 
 @Serializable
 data class SyncedPlayerState(
-    val schemaVersion: Int = 1,
+    val schemaVersion: Int = 2,
     val updatedAtEpochMs: Long = 0L,
     val settings: AppSettings = AppSettings(),
     val bookStates: Map<String, BookPlaybackState> = emptyMap()
-)
+) {
+    fun migratedIfNeeded(): SyncedPlayerState {
+        val migratedSettings = settings.migratedIfNeeded()
+        return if (migratedSettings !== settings || schemaVersion < 2) {
+            copy(schemaVersion = 2, settings = migratedSettings)
+        } else {
+            this
+        }
+    }
+}
 
 @Serializable
 data class SyncedCatalog(
-    val schemaVersion: Int = 1,
+    val schemaVersion: Int = 2,
+    val libraryId: String = "",
     val folderId: String = "",
     val updatedAtEpochMs: Long = 0L,
     val books: Map<String, AudiobookEntry> = emptyMap()
@@ -121,7 +225,10 @@ data class SyncedCatalog(
 data class DriveFolderItem(
     val id: String,
     val name: String,
-    val modifiedEpochMs: Long = 0L
+    val modifiedEpochMs: Long = 0L,
+    val ownerName: String? = null,
+    val ownerEmail: String? = null,
+    val isShared: Boolean = false
 )
 
 data class SyncStatus(

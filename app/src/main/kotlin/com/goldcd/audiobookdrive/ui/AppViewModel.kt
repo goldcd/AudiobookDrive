@@ -34,23 +34,47 @@ enum class AppDestination(val title: String) {
     SETTINGS("Settings")
 }
 
+enum class DrivePickerTab(val label: String) {
+    MY_DRIVE("My Drive"),
+    SHARED_WITH_ME("Shared with me"),
+    PASTE_LINK("Paste Link")
+}
+
 data class DriveBrowserUiState(
     val isOpen: Boolean = false,
+    val activeTab: DrivePickerTab = DrivePickerTab.MY_DRIVE,
     val isAuthorizing: Boolean = false,
     val isAuthorized: Boolean = false,
     val signedInEmail: String? = null,
     val isLoadingFolders: Boolean = false,
-    val breadcrumbs: List<DriveFolderItem> = listOf(DriveFolderItem("root", "My Drive")),
+    val breadcrumbs: List<DriveFolderItem> = listOf(DriveFolderItem(ROOT_MY_DRIVE_ID, "My Drive")),
     val folders: List<DriveFolderItem> = emptyList(),
+    val linkInput: String = "",
+    val isResolvingLink: Boolean = false,
     val errorMessage: String? = null,
     val pendingAuthIntent: PendingIntent? = null
-)
+) {
+    companion object {
+        const val ROOT_MY_DRIVE_ID = "root"
+        const val VIRTUAL_SHARED_ROOT_ID = "__shared_with_me_root__"
+    }
+
+    val canConfirmCurrentFolder: Boolean
+        get() = activeTab != DrivePickerTab.PASTE_LINK &&
+            breadcrumbs.lastOrNull()?.id != VIRTUAL_SHARED_ROOT_ID
+}
 
 data class LibraryFilterState(
     val searchQuery: String = "",
     val sortOption: LibrarySortOption = LibrarySortOption.DATE_ADDED,
-    val sortAscending: Boolean = false
-)
+    val sortAscending: Boolean = false,
+    val selectedLibraryId: String = FILTER_ALL_LIBRARIES
+) {
+    companion object {
+        const val FILTER_ALL_LIBRARIES = "__all_libraries__"
+        const val FILTER_LOCAL_ONLY = "__local_only__"
+    }
+}
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -89,16 +113,45 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    val unlinkedLocalBooksCount: StateFlow<Int> = combine(allBooks, syncedState) { books, state ->
+        val mountedIds = state.settings.libraries.map { it.id }.toSet()
+        books.count { b -> b.isDownloaded && (b.libraryId == null || b.libraryId !in mountedIds) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
+
     val filteredAndSortedBooks: StateFlow<List<AudiobookEntry>> = combine(
         allBooks,
         _filterState,
-        downloadProgress
-    ) { books, filter, dlProgress ->
+        downloadProgress,
+        syncedState
+    ) { books, filter, dlProgress, state ->
+        val mountedIds = state.settings.libraries.map { it.id }.toSet()
+
+        // Filter by selected library chip (All, specific LibraryMount, or unlinked Local-only)
+        val effectiveFilterId = when (filter.selectedLibraryId) {
+            LibraryFilterState.FILTER_ALL_LIBRARIES -> LibraryFilterState.FILTER_ALL_LIBRARIES
+            LibraryFilterState.FILTER_LOCAL_ONLY -> {
+                val hasAnyUnlinked = books.any { it.isDownloaded && (it.libraryId == null || it.libraryId !in mountedIds) }
+                if (hasAnyUnlinked) LibraryFilterState.FILTER_LOCAL_ONLY else LibraryFilterState.FILTER_ALL_LIBRARIES
+            }
+            else -> if (filter.selectedLibraryId in mountedIds) {
+                filter.selectedLibraryId
+            } else {
+                LibraryFilterState.FILTER_ALL_LIBRARIES
+            }
+        }
+
+        val byLibrary = when (effectiveFilterId) {
+            LibraryFilterState.FILTER_ALL_LIBRARIES -> books
+            LibraryFilterState.FILTER_LOCAL_ONLY ->
+                books.filter { it.isDownloaded && (it.libraryId == null || it.libraryId !in mountedIds) }
+            else -> books.filter { it.libraryId == effectiveFilterId }
+        }
+
         val q = filter.searchQuery.trim().lowercase()
         val matched = if (q.isEmpty()) {
-            books
+            byLibrary
         } else {
-            books.filter { b ->
+            byLibrary.filter { b ->
                 b.title.lowercase().contains(q) ||
                     b.author.lowercase().contains(q) ||
                     b.narrator.lowercase().contains(q) ||
@@ -133,6 +186,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun getCoverFile(book: AudiobookEntry): File? = repository.getCoverFile(book)
 
+    fun isBookUnlinked(book: AudiobookEntry): Boolean = repository.isBookUnlinked(book)
+
     fun getSigningSha1(): String = app.authManager.getSigningSha1Fingerprint()
 
     fun getPackageName(): String = app.packageName
@@ -145,6 +200,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setSearchQuery(query: String) {
         _filterState.update { it.copy(searchQuery = query) }
+    }
+
+    fun setLibraryFilter(libraryId: String) {
+        _filterState.update { it.copy(selectedLibraryId = libraryId) }
     }
 
     fun setSortOption(option: LibrarySortOption) {
@@ -182,6 +241,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun backupProgressJsonNow() {
         viewModelScope.launch {
             repository.syncLibraryWithRemote(pushOnly = true)
+        }
+    }
+
+    fun updateLibraryMount(libraryId: String, displayName: String, colorArgb: Long) {
+        viewModelScope.launch {
+            repository.updateLibraryMount(libraryId, displayName, colorArgb)
+        }
+    }
+
+    fun removeLibraryMount(libraryId: String) {
+        if (_filterState.value.selectedLibraryId == libraryId) {
+            _filterState.update { it.copy(selectedLibraryId = LibraryFilterState.FILTER_ALL_LIBRARIES) }
+        }
+        viewModelScope.launch {
+            repository.removeLibraryMount(libraryId)
         }
     }
 
@@ -227,19 +301,59 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Google Drive OAuth & Folder Picker Flow ---
 
-    fun openDriveFolderPicker() {
+    fun openDriveFolderPicker(initialTab: DrivePickerTab = DrivePickerTab.MY_DRIVE) {
+        val initialRoot = rootBreadcrumbForTab(initialTab)
         _driveBrowser.update {
             it.copy(
                 isOpen = true,
+                activeTab = initialTab,
                 errorMessage = null,
-                breadcrumbs = listOf(DriveFolderItem("root", "My Drive"))
+                linkInput = "",
+                isResolvingLink = false,
+                breadcrumbs = listOf(initialRoot),
+                folders = emptyList()
             )
         }
         startGoogleDriveAuth()
     }
 
     fun closeDriveFolderPicker() {
-        _driveBrowser.update { it.copy(isOpen = false, pendingAuthIntent = null, errorMessage = null) }
+        _driveBrowser.update {
+            it.copy(
+                isOpen = false,
+                pendingAuthIntent = null,
+                errorMessage = null,
+                isResolvingLink = false
+            )
+        }
+    }
+
+    fun selectDrivePickerTab(tab: DrivePickerTab) {
+        val rootCrumb = rootBreadcrumbForTab(tab)
+        _driveBrowser.update {
+            it.copy(
+                activeTab = tab,
+                breadcrumbs = listOf(rootCrumb),
+                folders = emptyList(),
+                errorMessage = null
+            )
+        }
+        if (_driveBrowser.value.isAuthorized && tab != DrivePickerTab.PASTE_LINK) {
+            loadDriveFoldersForCrumb(rootCrumb.id)
+        }
+    }
+
+    fun setDriveLinkInput(input: String) {
+        _driveBrowser.update { it.copy(linkInput = input, errorMessage = null) }
+    }
+
+    private fun rootBreadcrumbForTab(tab: DrivePickerTab): DriveFolderItem {
+        return when (tab) {
+            DrivePickerTab.SHARED_WITH_ME ->
+                DriveFolderItem(DriveBrowserUiState.VIRTUAL_SHARED_ROOT_ID, "Shared with me", isShared = true)
+            else ->
+                DriveFolderItem(DriveBrowserUiState.ROOT_MY_DRIVE_ID, "My Drive")
+        }
     }
 
     fun startGoogleDriveAuth() {
@@ -247,11 +361,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             _driveBrowser.update { it.copy(isAuthorizing = true, errorMessage = null, pendingAuthIntent = null) }
             when (val outcome = app.authManager.authorizeInteractiveOrSilent()) {
                 is DriveAuthOutcome.Authorized -> {
-                    val email = outcome.email ?: runCatching { app.driveClient.fetchSignedInEmail() }.getOrNull()
-                    _driveBrowser.update {
-                        it.copy(isAuthorizing = false, isAuthorized = true, signedInEmail = email)
-                    }
-                    loadDriveSubfolders("root")
+                    onDriveAuthorized(outcome.email)
                 }
                 is DriveAuthOutcome.NeedsResolution -> {
                     _driveBrowser.update {
@@ -275,11 +385,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             when (val outcome = app.authManager.handleResolutionIntent(resultData)) {
                 is DriveAuthOutcome.Authorized -> {
-                    val email = outcome.email ?: runCatching { app.driveClient.fetchSignedInEmail() }.getOrNull()
-                    _driveBrowser.update {
-                        it.copy(isAuthorizing = false, isAuthorized = true, signedInEmail = email, errorMessage = null)
-                    }
-                    loadDriveSubfolders(_driveBrowser.value.breadcrumbs.lastOrNull()?.id ?: "root")
+                    onDriveAuthorized(outcome.email)
                 }
                 is DriveAuthOutcome.NeedsResolution -> {
                     _driveBrowser.update { it.copy(pendingAuthIntent = outcome.pendingIntent) }
@@ -291,24 +397,54 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private suspend fun onDriveAuthorized(initialEmail: String?) {
+        val email = initialEmail ?: runCatching { app.driveClient.fetchSignedInEmail() }.getOrNull()
+        _driveBrowser.update {
+            it.copy(isAuthorizing = false, isAuthorized = true, signedInEmail = email, errorMessage = null)
+        }
+        // Automatically sync/restore any existing appDataFolder config & libraries on sign-in
+        viewModelScope.launch {
+            repository.syncAccountAndRestoreFromAppData(email)
+        }
+        val state = _driveBrowser.value
+        if (state.activeTab != DrivePickerTab.PASTE_LINK) {
+            loadDriveFoldersForCrumb(
+                state.breadcrumbs.lastOrNull()?.id ?: DriveBrowserUiState.ROOT_MY_DRIVE_ID
+            )
+        }
+    }
+
     fun openDriveSubfolder(folder: DriveFolderItem) {
         _driveBrowser.update { state ->
             val existingIdx = state.breadcrumbs.indexOfFirst { it.id == folder.id }
             val nextCrumbs = if (existingIdx >= 0) {
                 state.breadcrumbs.subList(0, existingIdx + 1)
             } else {
-                state.breadcrumbs + folder
+                // Inherit top-level sharer/owner metadata when drilling into subfolders of a shared root
+                val parentOwnerName = state.breadcrumbs.lastOrNull()?.ownerName
+                val parentOwnerEmail = state.breadcrumbs.lastOrNull()?.ownerEmail
+                val parentShared = state.breadcrumbs.lastOrNull()?.isShared == true
+                val enriched = folder.copy(
+                    ownerName = folder.ownerName ?: parentOwnerName,
+                    ownerEmail = folder.ownerEmail ?: parentOwnerEmail,
+                    isShared = folder.isShared || parentShared
+                )
+                state.breadcrumbs + enriched
             }
             state.copy(breadcrumbs = nextCrumbs, errorMessage = null)
         }
-        loadDriveSubfolders(folder.id)
+        loadDriveFoldersForCrumb(folder.id)
     }
 
-    private fun loadDriveSubfolders(parentId: String) {
+    private fun loadDriveFoldersForCrumb(crumbId: String) {
         viewModelScope.launch {
             _driveBrowser.update { it.copy(isLoadingFolders = true, errorMessage = null) }
             runCatching {
-                app.driveClient.listFolders(parentId)
+                if (crumbId == DriveBrowserUiState.VIRTUAL_SHARED_ROOT_ID) {
+                    app.driveClient.listSharedWithMeFolders()
+                } else {
+                    app.driveClient.listFolders(crumbId)
+                }
             }.onSuccess { list ->
                 _driveBrowser.update { it.copy(isLoadingFolders = false, folders = list) }
             }.onFailure { err ->
@@ -322,34 +458,54 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun createNewDriveFolder(name: String) {
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) return
-        val parentId = _driveBrowser.value.breadcrumbs.lastOrNull()?.id ?: "root"
-        viewModelScope.launch {
-            _driveBrowser.update { it.copy(isLoadingFolders = true, errorMessage = null) }
-            runCatching {
-                app.driveClient.createFolder(trimmed, parentId)
-            }.onSuccess { created ->
-                openDriveSubfolder(created)
-            }.onFailure { err ->
-                _driveBrowser.update {
-                    it.copy(
-                        isLoadingFolders = false,
-                        errorMessage = err.localizedMessage ?: "Could not create folder."
-                    )
-                }
-            }
-        }
-    }
-
     fun confirmCurrentDriveFolder() {
-        val currentFolder = _driveBrowser.value.breadcrumbs.lastOrNull() ?: return
-        val email = _driveBrowser.value.signedInEmail
+        val state = _driveBrowser.value
+        if (!state.canConfirmCurrentFolder) return
+        val currentFolder = state.breadcrumbs.lastOrNull() ?: return
+        val pathParts = state.breadcrumbs
+            .filterNot { it.id == DriveBrowserUiState.VIRTUAL_SHARED_ROOT_ID }
+            .map { it.name }
+        val displayPath = pathParts.joinToString(" / ").ifBlank { currentFolder.name }
+        val email = state.signedInEmail
+
         _driveBrowser.update { it.copy(isOpen = false) }
         _currentDestination.value = AppDestination.LIBRARY
         viewModelScope.launch {
-            repository.selectGoogleDriveFolder(currentFolder.id, currentFolder.name, email)
+            repository.addGoogleDriveLibrary(
+                folder = currentFolder,
+                folderPath = displayPath,
+                accountEmail = email
+            )
+        }
+    }
+
+    fun resolveAndAddPastedDriveLink() {
+        val raw = _driveBrowser.value.linkInput.trim()
+        if (raw.isEmpty()) {
+            _driveBrowser.update { it.copy(errorMessage = "Please paste a Google Drive folder link or ID.") }
+            return
+        }
+        val email = _driveBrowser.value.signedInEmail
+        viewModelScope.launch {
+            _driveBrowser.update { it.copy(isResolvingLink = true, errorMessage = null) }
+            runCatching {
+                app.driveClient.resolveFolderFromLinkOrId(raw)
+            }.onSuccess { resolvedFolder ->
+                _driveBrowser.update { it.copy(isResolvingLink = false, isOpen = false, linkInput = "") }
+                _currentDestination.value = AppDestination.LIBRARY
+                repository.addGoogleDriveLibrary(
+                    folder = resolvedFolder,
+                    folderPath = resolvedFolder.name,
+                    accountEmail = email
+                )
+            }.onFailure { err ->
+                _driveBrowser.update {
+                    it.copy(
+                        isResolvingLink = false,
+                        errorMessage = err.localizedMessage ?: "Unable to open shared folder link."
+                    )
+                }
+            }
         }
     }
 

@@ -176,7 +176,7 @@ class PlayerControllerManager(
             if (savedState.isCompleted && pos >= (book.durationMs - 5_000L).coerceAtLeast(1L)) 0L else pos
         } ?: 0L
         val speed = savedState?.playbackSpeed ?: repository.playerState.value.settings.defaultPlaybackSpeed
-        val coverUri = repository.getCoverFile(book)?.let { Uri.fromFile(it) }
+        val coverUri = CoverArtContentProvider.uriForFile(context, repository.getCoverFile(book))
 
         val item = MediaItem.Builder()
             .setMediaId(book.id)

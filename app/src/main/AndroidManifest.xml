@@ -33,7 +33,14 @@
             </intent-filter>
         </activity>
 
-        <!-- Media3 MediaLibraryService supporting Background Playback, Lock Screen & Android Auto -->
+        <!-- Read-only cover art provider for cross-process Android Auto & SystemUI artwork -->
+        <provider
+            android:name=".playback.CoverArtContentProvider"
+            android:authorities="${applicationId}.covers"
+            android:exported="true"
+            android:grantUriPermissions="true" />
+
+        <!-- Media3 MediaLibraryService supporting Background Playback, Lock Screen, Widgets & Android Auto -->
         <service
             android:name=".playback.PlaybackService"
             android:foregroundServiceType="mediaPlayback"
@@ -52,6 +59,32 @@
             <intent-filter>
                 <action android:name="android.intent.action.MEDIA_BUTTON" />
             </intent-filter>
+        </receiver>
+
+        <!-- Home Screen Playback Widget Preset 1: Compact 2x1 (Resizable) -->
+        <receiver
+            android:name=".widget.CompactAudiobookWidgetReceiver"
+            android:label="@string/widget_compact_label"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_compact" />
+        </receiver>
+
+        <!-- Home Screen Playback Widget Preset 2: Wide 4x1 (Resizable) -->
+        <receiver
+            android:name=".widget.WideAudiobookWidgetReceiver"
+            android:label="@string/widget_wide_label"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_wide" />
         </receiver>
     </application>
 

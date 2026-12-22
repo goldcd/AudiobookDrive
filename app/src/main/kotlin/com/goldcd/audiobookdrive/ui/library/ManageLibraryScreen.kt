@@ -1,6 +1,7 @@
 package com.goldcd.audiobookdrive.ui.library
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -18,8 +19,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Clear
@@ -31,7 +34,9 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -41,24 +46,30 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.goldcd.audiobookdrive.model.AppSettings
 import com.goldcd.audiobookdrive.model.AudiobookEntry
 import com.goldcd.audiobookdrive.model.BookPlaybackState
+import com.goldcd.audiobookdrive.model.LibraryMount
 import com.goldcd.audiobookdrive.model.LibrarySortOption
-import com.goldcd.audiobookdrive.model.LibrarySourceMode
 import com.goldcd.audiobookdrive.model.SyncStatus
 import com.goldcd.audiobookdrive.ui.LibraryFilterState
 import com.goldcd.audiobookdrive.ui.components.BookCoverArtwork
@@ -71,6 +82,7 @@ fun ManageLibraryScreen(
     books: List<AudiobookEntry>,
     totalBooksCount: Int,
     downloadedCount: Int,
+    unlinkedLocalCount: Int,
     localStorageBytes: Long,
     filterState: LibraryFilterState,
     bookStates: Map<String, BookPlaybackState>,
@@ -81,6 +93,7 @@ fun ManageLibraryScreen(
     resolveCoverFile: (AudiobookEntry) -> File?,
     onOpenDrawer: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
+    onSelectLibraryFilter: (String) -> Unit,
     onSelectSortOption: (LibrarySortOption) -> Unit,
     onToggleSortDirection: () -> Unit,
     onToggleLocalStorage: (AudiobookEntry, Boolean) -> Unit,
@@ -88,6 +101,18 @@ fun ManageLibraryScreen(
     onRefreshLibrary: () -> Unit,
     onOpenDrivePicker: () -> Unit
 ) {
+    val librariesById = remember(settings.libraries) {
+        settings.libraries.associateBy { it.id }
+    }
+    var pendingUnlinkedDeleteBook by remember { mutableStateOf<AudiobookEntry?>(null) }
+
+    val subtitleText = when {
+        settings.libraries.size == 1 -> settings.libraries.first().displayName
+        settings.libraries.size > 1 -> "${settings.libraries.size} libraries connected"
+        unlinkedLocalCount > 0 -> "Local books only"
+        else -> "No libraries connected"
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -104,7 +129,7 @@ fun ManageLibraryScreen(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = settings.driveFolderName ?: "No folder selected",
+                            text = subtitleText,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -115,12 +140,13 @@ fun ManageLibraryScreen(
                 actions = {
                     IconButton(
                         onClick = onRefreshLibrary,
-                        enabled = !syncStatus.isSyncing && settings.sourceMode != LibrarySourceMode.UNCONFIGURED
+                        enabled = !syncStatus.isSyncing &&
+                            (settings.hasConfiguredLibraries || !settings.accountEmail.isNullOrBlank())
                     ) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Sync Library")
+                        Icon(Icons.Default.Refresh, contentDescription = "Sync Libraries")
                     }
                     IconButton(onClick = onOpenDrivePicker) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = "Select Google Drive Folder")
+                        Icon(Icons.Default.FolderOpen, contentDescription = "Add Google Drive Library")
                     }
                 }
             )
@@ -165,7 +191,7 @@ fun ManageLibraryScreen(
                         }
 
                         Text(
-                            text = "Drive files stay intact",
+                            text = "Read-only libraries",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.tertiary
                         )
@@ -225,11 +251,93 @@ fun ManageLibraryScreen(
                     .padding(horizontal = 16.dp, vertical = 4.dp)
             )
 
-            // 3. Sort Chips + Direction Toggle
+            // 3. Library Source Filter Chips (always shown when >=1 library or unlinked local books exist)
+            if (settings.libraries.isNotEmpty() || unlinkedLocalCount > 0) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 2.dp)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = filterState.selectedLibraryId == LibraryFilterState.FILTER_ALL_LIBRARIES,
+                        onClick = { onSelectLibraryFilter(LibraryFilterState.FILTER_ALL_LIBRARIES) },
+                        label = { Text("All") }
+                    )
+
+                    settings.libraries.forEach { lib ->
+                        FilterChip(
+                            selected = filterState.selectedLibraryId == lib.id,
+                            onClick = {
+                                val next = if (filterState.selectedLibraryId == lib.id) {
+                                    LibraryFilterState.FILTER_ALL_LIBRARIES
+                                } else {
+                                    lib.id
+                                }
+                                onSelectLibraryFilter(next)
+                            },
+                            leadingIcon = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(lib.colorArgb))
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = lib.displayName,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        )
+                    }
+
+                    if (unlinkedLocalCount > 0) {
+                        FilterChip(
+                            selected = filterState.selectedLibraryId == LibraryFilterState.FILTER_LOCAL_ONLY,
+                            onClick = {
+                                val next = if (filterState.selectedLibraryId == LibraryFilterState.FILTER_LOCAL_ONLY) {
+                                    LibraryFilterState.FILTER_ALL_LIBRARIES
+                                } else {
+                                    LibraryFilterState.FILTER_LOCAL_ONLY
+                                }
+                                onSelectLibraryFilter(next)
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Smartphone,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            },
+                            label = { Text("Local only ($unlinkedLocalCount)") }
+                        )
+                    }
+
+                    FilterChip(
+                        selected = false,
+                        onClick = onOpenDrivePicker,
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "Add library",
+                                modifier = Modifier.size(15.dp)
+                            )
+                        },
+                        label = { Text("Add Library") }
+                    )
+                }
+            }
+
+            // 4. Sort Chips + Direction Toggle
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
@@ -263,8 +371,8 @@ fun ManageLibraryScreen(
                 }
             }
 
-            // 4. Book List or Empty Prompt
-            if (settings.sourceMode == LibrarySourceMode.UNCONFIGURED) {
+            // 5. Book List or Empty Prompt
+            if (!settings.hasConfiguredLibraries && totalBooksCount == 0) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -273,19 +381,19 @@ fun ManageLibraryScreen(
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            text = "No Library Folder Linked Yet",
+                            text = "No Audiobook Libraries Linked Yet",
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "Select an existing Google Drive folder (or create a new one) to sync your M4B audiobooks.",
+                            text = "Add a folder from your Google Drive or a friend's shared library to browse and download M4B audiobooks.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(modifier = Modifier.height(16.dp))
                         Button(onClick = onOpenDrivePicker, modifier = Modifier.fillMaxWidth()) {
-                            Text("Choose / Create Google Drive Folder")
+                            Text("Add Google Drive Library")
                         }
                     }
                 }
@@ -300,7 +408,7 @@ fun ManageLibraryScreen(
                         text = if (filterState.searchQuery.isNotBlank()) {
                             "No books match \"${filterState.searchQuery}\"."
                         } else {
-                            "No .m4b audiobooks found in this folder."
+                            "No .m4b audiobooks found for the selected filter."
                         },
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -313,17 +421,26 @@ fun ManageLibraryScreen(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(books, key = { it.id }) { book ->
+                        val sourceMount = book.libraryId?.let { librariesById[it] }
                         LibraryBookCard(
                             book = book,
+                            sourceLibrary = sourceMount,
                             playbackState = bookStates[book.id],
                             downloadFraction = downloadProgress[book.id],
                             isActiveInPlayer = book.id == activeBookId,
                             coverFile = resolveCoverFile(book),
-                            onToggleLocal = { desired -> onToggleLocalStorage(book, desired) },
+                            onToggleLocal = { desired ->
+                                if (!desired && sourceMount == null && book.isDownloaded) {
+                                    // Unlinked local book: warn user they cannot re-download it!
+                                    pendingUnlinkedDeleteBook = book
+                                } else {
+                                    onToggleLocalStorage(book, desired)
+                                }
+                            },
                             onClickCard = {
                                 if (book.isDownloaded) {
                                     onPlayLocalBook(book)
-                                } else if (!downloadProgress.containsKey(book.id)) {
+                                } else if (sourceMount != null && !downloadProgress.containsKey(book.id)) {
                                     onToggleLocalStorage(book, true)
                                 }
                             }
@@ -333,11 +450,45 @@ fun ManageLibraryScreen(
             }
         }
     }
+
+    pendingUnlinkedDeleteBook?.let { unlinkedBook ->
+        AlertDialog(
+            onDismissRequest = { pendingUnlinkedDeleteBook = null },
+            title = { Text("Delete Local Copy?") },
+            text = {
+                Text(
+                    "\"${unlinkedBook.title}\" is no longer linked to any connected library. " +
+                        "If you turn off local storage, it will be deleted from this device and " +
+                        "cannot be re-downloaded unless you add its library again."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onToggleLocalStorage(unlinkedBook, false)
+                        pendingUnlinkedDeleteBook = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Delete Local Copy")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingUnlinkedDeleteBook = null }) {
+                    Text("Keep Local")
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun LibraryBookCard(
     book: AudiobookEntry,
+    sourceLibrary: LibraryMount?,
     playbackState: BookPlaybackState?,
     downloadFraction: Float?,
     isActiveInPlayer: Boolean,
@@ -375,13 +526,27 @@ private fun LibraryBookCard(
                 Spacer(modifier = Modifier.width(14.dp))
 
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = book.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        if (sourceLibrary != null) {
+                            Box(
+                                modifier = Modifier
+                                    .size(10.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(sourceLibrary.colorArgb))
+                            )
+                        }
+                        Text(
+                            text = book.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                     Text(
                         text = book.author,
                         style = MaterialTheme.typography.bodyMedium,
@@ -449,7 +614,11 @@ private fun LibraryBookCard(
                                 modifier = Modifier.size(13.dp)
                             )
                             Text(
-                                text = if (book.isDownloaded) "Local" else "Remote",
+                                text = when {
+                                    book.isDownloaded && sourceLibrary == null -> "Local only"
+                                    book.isDownloaded -> "Local"
+                                    else -> "Remote"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = if (book.isDownloaded) FontWeight.Bold else FontWeight.Normal,
                                 color = if (book.isDownloaded) {

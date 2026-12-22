@@ -1,3 +1,7 @@
 <resources>
     <string name="app_name">Audiobook Drive</string>
+    <string name="widget_compact_label">Audiobook Player (2×1)</string>
+    <string name="widget_compact_desc">Compact cover &amp; play/pause control (resizable)</string>
+    <string name="widget_wide_label">Audiobook Player (4×1)</string>
+    <string name="widget_wide_desc">Cover, book title, rewind &amp; play/pause (resizable)</string>
 </resources>

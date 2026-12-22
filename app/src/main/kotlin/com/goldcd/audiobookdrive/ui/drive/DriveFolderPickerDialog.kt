@@ -25,15 +25,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderShared
 import androidx.compose.material.icons.filled.Info
-import androidx.compose.material.icons.filled.LibraryMusic
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -55,11 +56,13 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.goldcd.audiobookdrive.model.DriveFolderItem
 import com.goldcd.audiobookdrive.ui.DriveBrowserUiState
+import com.goldcd.audiobookdrive.ui.DrivePickerTab
 
 @Composable
 fun DriveFolderPickerDialog(
@@ -70,15 +73,15 @@ fun DriveFolderPickerDialog(
     onRetryAuth: () -> Unit,
     onConsumePendingIntent: () -> Unit,
     onAuthResolutionResult: (android.content.Intent?) -> Unit,
+    onSelectTab: (DrivePickerTab) -> Unit,
     onOpenFolder: (DriveFolderItem) -> Unit,
-    onCreateFolder: (String) -> Unit,
-    onSelectCurrentFolder: () -> Unit
+    onSelectCurrentFolder: () -> Unit,
+    onLinkInputChange: (String) -> Unit,
+    onConfirmPastedLink: () -> Unit
 ) {
     if (!state.isOpen) return
 
     val clipboard = LocalClipboardManager.current
-    var showCreateFolderPrompt by remember { mutableStateOf(false) }
-    var newFolderName by remember { mutableStateOf("Audiobooks") }
     var showOauthHelp by remember(state.errorMessage) {
         mutableStateOf(state.errorMessage?.contains("Google Cloud Console", ignoreCase = true) == true)
     }
@@ -118,15 +121,17 @@ fun DriveFolderPickerDialog(
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Select Google Drive Library",
+                            text = "Add Google Drive Library",
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold
                         )
                         if (!state.signedInEmail.isNullOrBlank()) {
                             Text(
-                                text = state.signedInEmail,
+                                text = "${state.signedInEmail} • Read-only library access",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -169,7 +174,7 @@ fun DriveFolderPickerDialog(
                         }
 
                         Text(
-                            text = "Sign in with Google to pick an existing audiobook folder or create a new one. Your Drive .m4b files are accessed strictly read-only.",
+                            text = "Sign in with Google to add an audiobook folder from My Drive or Shared with me. Audiobook folders are accessed strictly read-only; your private listening progress syncs separately via hidden app data.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -217,122 +222,223 @@ fun DriveFolderPickerDialog(
                     }
 
                     else -> {
-                        // Breadcrumb trail
+                        // Source mode tabs: My Drive | Shared with me | Paste Link
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .horizontalScroll(rememberScrollState()),
-                            verticalAlignment = Alignment.CenterVertically
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            state.breadcrumbs.forEachIndexed { idx, crumb ->
-                                TextButton(onClick = { onOpenFolder(crumb) }) {
-                                    Text(
-                                        text = crumb.name,
-                                        fontWeight = if (idx == state.breadcrumbs.lastIndex) {
-                                            FontWeight.Bold
-                                        } else {
-                                            FontWeight.Normal
+                            DrivePickerTab.entries.forEach { tab ->
+                                FilterChip(
+                                    selected = state.activeTab == tab,
+                                    onClick = { onSelectTab(tab) },
+                                    leadingIcon = {
+                                        val icon = when (tab) {
+                                            DrivePickerTab.MY_DRIVE -> Icons.Default.Folder
+                                            DrivePickerTab.SHARED_WITH_ME -> Icons.Default.FolderShared
+                                            DrivePickerTab.PASTE_LINK -> Icons.Default.Link
                                         }
-                                    )
-                                }
-                                if (idx < state.breadcrumbs.lastIndex) {
-                                    Icon(
-                                        imageVector = Icons.Default.ChevronRight,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
+                                        Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    },
+                                    label = { Text(tab.label) }
+                                )
                             }
                         }
 
-                        HorizontalDivider()
+                        Spacer(modifier = Modifier.height(8.dp))
 
-                        if (state.isLoadingFolders) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(220.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                CircularProgressIndicator()
-                            }
-                        } else if (state.folders.isEmpty()) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(160.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
+                        if (state.activeTab == DrivePickerTab.PASTE_LINK) {
+                            Text(
+                                text = "If a friend sent you a Google Drive folder link (e.g. \"Anyone with the link can view\"), paste it below to add their library directly:",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            OutlinedTextField(
+                                value = state.linkInput,
+                                onValueChange = onLinkInputChange,
+                                label = { Text("Google Drive folder URL or ID") },
+                                placeholder = { Text("https://drive.google.com/drive/folders/...") },
+                                singleLine = true,
+                                trailingIcon = {
+                                    IconButton(
+                                        onClick = {
+                                            val clip = clipboard.getText()?.text.orEmpty()
+                                            if (clip.isNotBlank()) onLinkInputChange(clip)
+                                        }
+                                    ) {
+                                        Icon(Icons.Default.ContentPaste, contentDescription = "Paste from clipboard")
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            if (!state.errorMessage.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(8.dp))
                                 Text(
-                                    text = "No subfolders inside \"${state.breadcrumbs.last().name}\".\nTap \"Use This Folder\" below or create a new folder.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    text = state.errorMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
                                 )
                             }
+
+                            Spacer(modifier = Modifier.height(14.dp))
+
+                            Button(
+                                onClick = onConfirmPastedLink,
+                                enabled = !state.isResolvingLink && state.linkInput.isNotBlank(),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                if (state.isResolvingLink) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(18.dp),
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Verifying Folder...")
+                                } else {
+                                    Text("Add Shared Folder")
+                                }
+                            }
                         } else {
-                            LazyColumn(
+                            // Breadcrumb trail for My Drive or Shared with me
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 160.dp, max = 300.dp)
+                                    .horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                items(state.folders, key = { it.id }) { folder ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable { onOpenFolder(folder) }
-                                            .padding(vertical = 12.dp, horizontal = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Folder,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary
-                                        )
-                                        Spacer(modifier = Modifier.width(12.dp))
+                                state.breadcrumbs.forEachIndexed { idx, crumb ->
+                                    TextButton(onClick = { onOpenFolder(crumb) }) {
                                         Text(
-                                            text = folder.name,
-                                            style = MaterialTheme.typography.bodyLarge,
-                                            modifier = Modifier.weight(1f)
+                                            text = crumb.name,
+                                            fontWeight = if (idx == state.breadcrumbs.lastIndex) {
+                                                FontWeight.Bold
+                                            } else {
+                                                FontWeight.Normal
+                                            }
                                         )
+                                    }
+                                    if (idx < state.breadcrumbs.lastIndex) {
                                         Icon(
                                             imageVector = Icons.Default.ChevronRight,
                                             contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                            modifier = Modifier.size(16.dp)
                                         )
                                     }
-                                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
                                 }
                             }
-                        }
 
-                        if (!state.errorMessage.isNullOrBlank()) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = state.errorMessage,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error
-                            )
-                        }
+                            HorizontalDivider()
 
-                        Spacer(modifier = Modifier.height(12.dp))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            OutlinedButton(onClick = { showCreateFolderPrompt = true }) {
-                                Icon(
-                                    imageVector = Icons.Default.CreateNewFolder,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("New Folder")
+                            if (state.isLoadingFolders) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(220.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    CircularProgressIndicator()
+                                }
+                            } else if (state.folders.isEmpty()) {
+                                val atSharedRoot =
+                                    state.breadcrumbs.lastOrNull()?.id == DriveBrowserUiState.VIRTUAL_SHARED_ROOT_ID
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(160.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = if (atSharedRoot) {
+                                            "No folders appear under \"Shared with me\" yet.\nIf a friend sent a share link, switch to the \"Paste Link\" tab above."
+                                        } else {
+                                            "No subfolders inside \"${state.breadcrumbs.last().name}\".\nTap \"Add Library\" below to use this folder."
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            } else {
+                                LazyColumn(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 160.dp, max = 290.dp)
+                                ) {
+                                    items(state.folders, key = { it.id }) { folder ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable { onOpenFolder(folder) }
+                                                .padding(vertical = 11.dp, horizontal = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                imageVector = if (folder.isShared) {
+                                                    Icons.Default.FolderShared
+                                                } else {
+                                                    Icons.Default.Folder
+                                                },
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                            Spacer(modifier = Modifier.width(12.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = folder.name,
+                                                    style = MaterialTheme.typography.bodyLarge
+                                                )
+                                                val sharer = folder.ownerName ?: folder.ownerEmail
+                                                if (folder.isShared && !sharer.isNullOrBlank()) {
+                                                    Text(
+                                                        text = "Shared by $sharer",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                            Icon(
+                                                imageVector = Icons.Default.ChevronRight,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+                                    }
+                                }
                             }
 
-                            Button(onClick = onSelectCurrentFolder) {
-                                Text("Use \"${state.breadcrumbs.last().name}\"")
+                            if (!state.errorMessage.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = state.errorMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            if (state.canConfirmCurrentFolder) {
+                                Button(
+                                    onClick = onSelectCurrentFolder,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Add \"${state.breadcrumbs.last().name}\" as Library")
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = {},
+                                    enabled = false,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Open a shared folder above to select it")
+                                }
                             }
                         }
                     }
@@ -349,37 +455,6 @@ fun DriveFolderPickerDialog(
                 }
             }
         }
-    }
-
-    if (showCreateFolderPrompt) {
-        AlertDialog(
-            onDismissRequest = { showCreateFolderPrompt = false },
-            title = { Text("Create Google Drive Folder") },
-            text = {
-                OutlinedTextField(
-                    value = newFolderName,
-                    onValueChange = { newFolderName = it },
-                    label = { Text("Folder name") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showCreateFolderPrompt = false
-                        onCreateFolder(newFolderName)
-                    }
-                ) {
-                    Text("Create")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showCreateFolderPrompt = false }) {
-                    Text("Cancel")
-                }
-            }
-        )
     }
 }
 

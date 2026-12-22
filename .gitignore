@@ -1,12 +1,9 @@
 *.iml
 .gradle
 /local.properties
-/.idea/caches
-/.idea/libraries
-/.idea/modules.xml
-/.idea/workspace.xml
-/.idea/navEditor.xml
-/.idea/assetWizardSettings.xml
+/.idea/
+.idea/
+.vscode/
 .DS_Store
 /build
 **/build/
@@ -14,5 +11,8 @@
 .externalNativeBuild
 .cxx
 local.properties
+keystore.properties
+keystore/
 *.jks
 *.keystore
+PLAY_STORE_INSTRUCTIONS.txt

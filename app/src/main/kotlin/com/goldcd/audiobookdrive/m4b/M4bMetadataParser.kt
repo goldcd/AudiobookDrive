@@ -104,7 +104,7 @@ object M4bMetadataParser {
     private const val MAX_METADATA_BOX_BYTES = 6 * 1024 * 1024 // 6 MB cap for udta/meta (covers high-res art)
     private const val MAX_CHAPTER_TRAK_BYTES = 512 * 1024      // Chapter tracks are tiny (~2-64 KB); audio traks are 2-15 MB
 
-    private val AUDIBLE_SUFFIX_REGEX = Regex("_[A-Z0-9]{10}_LC_\\d+_\\d+(?:_Stereo|_Mono)?$", RegexOption.IGNORE_CASE)
+    private val ENCODER_SUFFIX_REGEX = Regex("_[A-Z0-9]{10}_LC_\\d+_\\d+(?:_Stereo|_Mono)?$", RegexOption.IGNORE_CASE)
 
     suspend fun parse(rawSource: ByteRangeSource, fallbackFileName: String = ""): ParsedM4bMetadata {
         val source = if (rawSource is CachedByteRangeSource) rawSource else CachedByteRangeSource(rawSource)
@@ -469,7 +469,7 @@ object M4bMetadataParser {
         }
     }
 
-    // --- QuickTime Chapter Track Parsing (with Audible trak->udta->ilst fast-path!) ---
+    // --- QuickTime Chapter Track Parsing (with trak->udta->ilst fast-path) ---
 
     private data class StscEntry(val firstChunk: Int, val samplesPerChunk: Int)
 
@@ -673,8 +673,8 @@ object M4bMetadataParser {
             }
         }
 
-        // FAST PATH: If chapter titles are already embedded inside `trak -> udta -> meta -> ilst -> ©nam`
-        // (standard in Audible / Libation / AAXClean M4Bs!), avoid scattered `mdat` HTTP Range seeks!
+        // FAST PATH: If chapter titles are already embedded inside `trak -> udta -> meta -> ilst -> ©nam`,
+        // avoid scattered `mdat` HTTP Range seeks!
         if (track.embeddedUdtaTitles.size >= count && durationsTicks.isNotEmpty()) {
             val chapters = ArrayList<ChapterInfo>(count)
             var runningTicks = 0L
@@ -771,7 +771,7 @@ object M4bMetadataParser {
     fun fallbackFromFileName(fileName: String): ParsedM4bMetadata {
         val rawBase = fileName.substringAfterLast('/').substringAfterLast('\\')
             .removeSuffix(".m4b").removeSuffix(".M4B").trim()
-        val base = rawBase.replace(AUDIBLE_SUFFIX_REGEX, "").trim()
+        val base = rawBase.replace(ENCODER_SUFFIX_REGEX, "").trim()
         return if (" - " in base) {
             val parts = base.split(" - ", limit = 2)
             ParsedM4bMetadata(
