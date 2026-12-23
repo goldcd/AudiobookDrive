@@ -2,9 +2,12 @@ package com.goldcd.audiobookdrive.model
 
 import com.goldcd.audiobookdrive.data.LibraryRepository
 import com.goldcd.audiobookdrive.drive.GoogleDriveClient
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MultiLibraryStateTest {
@@ -131,5 +134,20 @@ class MultiLibraryStateTest {
         val c1 = LibraryColorPalette.pickNextColor(emptyList())
         val c2 = LibraryColorPalette.pickNextColor(listOf(c1))
         assertNotEquals(c1, c2)
+    }
+
+    @Test
+    fun `warnOnMobileDataDownload defaults to true on fresh and legacy JSON and persists false`() {
+        val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        assertTrue(AppSettings().warnOnMobileDataDownload)
+
+        // Older state JSON without warnOnMobileDataDownload key should default to true
+        val legacySettingsJson = """{"skipForwardSec":30,"skipBackSec":30}"""
+        val decodedLegacy = json.decodeFromString<AppSettings>(legacySettingsJson)
+        assertTrue(decodedLegacy.warnOnMobileDataDownload)
+
+        val disabled = decodedLegacy.copy(warnOnMobileDataDownload = false)
+        val roundTripped = json.decodeFromString<AppSettings>(json.encodeToString(AppSettings.serializer(), disabled))
+        assertFalse(roundTripped.warnOnMobileDataDownload)
     }
 }

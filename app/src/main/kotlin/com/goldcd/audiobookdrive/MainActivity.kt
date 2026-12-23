@@ -75,6 +75,9 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
     LifecycleEventEffect(Lifecycle.Event.ON_START) {
         viewModel.onAppForegrounded()
     }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        viewModel.onAppBackgrounded()
+    }
 
     val drawerSubtitle = when (val count = syncedState.settings.libraries.size) {
         0 -> "M4B Audiobook Player"

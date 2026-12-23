@@ -64,6 +64,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -76,7 +77,9 @@ import com.goldcd.audiobookdrive.model.SyncStatus
 import com.goldcd.audiobookdrive.ui.LibraryFilterState
 import com.goldcd.audiobookdrive.ui.components.BookCoverArtwork
 import com.goldcd.audiobookdrive.ui.util.Formatters
+import com.goldcd.audiobookdrive.ui.util.NetworkUtils
 import java.io.File
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -103,12 +106,22 @@ fun ManageLibraryScreen(
     onRefreshLibrary: () -> Unit,
     onOpenDrivePicker: () -> Unit
 ) {
+    val context = LocalContext.current
     val librariesById = remember(settings.libraries) {
         settings.libraries.associateBy { it.id }
     }
     val listState = rememberLazyListState()
     var pendingScrollToTopAfterRefresh by remember { mutableStateOf(false) }
     var pendingUnlinkedDeleteBook by remember { mutableStateOf<AudiobookEntry?>(null) }
+    var pendingMobileDataDownloadBook by remember { mutableStateOf<AudiobookEntry?>(null) }
+
+    val requestDownloadWithMobileCheck: (AudiobookEntry) -> Unit = { targetBook ->
+        if (settings.warnOnMobileDataDownload && NetworkUtils.isOnMobileData(context)) {
+            pendingMobileDataDownloadBook = targetBook
+        } else {
+            onToggleLocalStorage(targetBook, true)
+        }
+    }
 
     // Scroll to index 0 whenever sort/library filter changes so the top result is immediately visible
     LaunchedEffect(
@@ -462,18 +475,20 @@ fun ManageLibraryScreen(
                             isActiveInPlayer = book.id == activeBookId,
                             coverFile = resolveCoverFile(book),
                             onToggleLocal = { desired ->
-                                if (!desired && sourceMount == null && book.isDownloaded) {
+                                if (desired) {
+                                    requestDownloadWithMobileCheck(book)
+                                } else if (sourceMount == null && book.isDownloaded) {
                                     // Unlinked local book: warn user they cannot re-download it!
                                     pendingUnlinkedDeleteBook = book
                                 } else {
-                                    onToggleLocalStorage(book, desired)
+                                    onToggleLocalStorage(book, false)
                                 }
                             },
                             onClickCard = {
                                 if (book.isDownloaded) {
                                     onPlayLocalBook(book)
                                 } else if (sourceMount != null && !downloadProgress.containsKey(book.id)) {
-                                    onToggleLocalStorage(book, true)
+                                    requestDownloadWithMobileCheck(book)
                                 }
                             }
                         )
@@ -481,6 +496,37 @@ fun ManageLibraryScreen(
                 }
             }
         }
+    }
+
+    pendingMobileDataDownloadBook?.let { mobileBook ->
+        val sizeMbLabel = if (mobileBook.sizeBytes > 0L) {
+            val mb = (mobileBook.sizeBytes.toDouble() / (1024.0 * 1024.0)).roundToInt().coerceAtLeast(1)
+            "${mb}MB"
+        } else {
+            "this book"
+        }
+        AlertDialog(
+            onDismissRequest = { pendingMobileDataDownloadBook = null },
+            title = { Text("Mobile Data Download") },
+            text = {
+                Text("Download $sizeMbLabel over mobile?\nWarning can be turned off in settings.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onToggleLocalStorage(mobileBook, true)
+                        pendingMobileDataDownloadBook = null
+                    }
+                ) {
+                    Text("OK")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingMobileDataDownloadBook = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 
     pendingUnlinkedDeleteBook?.let { unlinkedBook ->

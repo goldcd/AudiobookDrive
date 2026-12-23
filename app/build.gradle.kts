@@ -22,8 +22,8 @@ android {
     applicationId = "com.goldcd.audiobookdrive"
     minSdk = 26
     targetSdk = 36
-    versionCode = 6
-    versionName = "1.1.1"
+    versionCode = 9
+    versionName = "1.2.2"
   }
 
   signingConfigs {
@@ -39,7 +39,11 @@ android {
 
   buildTypes {
     release {
-      isMinifyEnabled = false
+      isMinifyEnabled = true
+      isShrinkResources = true
+      ndk {
+        debugSymbolLevel = "SYMBOL_TABLE"
+      }
       if (keystorePropertiesFile.exists()) {
         signingConfig = signingConfigs.getByName("release")
       }

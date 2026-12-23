@@ -189,7 +189,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAppForegrounded() {
+        playerManager.setUiVisible(true)
         repository.onAppForegrounded()
+    }
+
+    fun onAppBackgrounded() {
+        playerManager.setUiVisible(false)
     }
 
     fun getCoverFile(book: AudiobookEntry): File? = repository.getCoverFile(book)

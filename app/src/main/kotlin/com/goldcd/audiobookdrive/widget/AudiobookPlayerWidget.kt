@@ -1,11 +1,13 @@
 package com.goldcd.audiobookdrive.widget
 
+import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.os.PowerManager
 import android.util.Log
 import android.util.LruCache
 import androidx.compose.runtime.Composable
@@ -81,8 +83,25 @@ object AudiobookWidgetUpdater {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var pendingJob: Job? = null
 
-    fun requestUpdate(context: Context) {
+    private fun hasAnyPlacedWidgets(context: Context): Boolean {
+        val mgr = AppWidgetManager.getInstance(context) ?: return false
+        val compactIds = mgr.getAppWidgetIds(ComponentName(context, CompactAudiobookWidgetReceiver::class.java))
+        if (compactIds != null && compactIds.isNotEmpty()) return true
+        val wideIds = mgr.getAppWidgetIds(ComponentName(context, WideAudiobookWidgetReceiver::class.java))
+        return wideIds != null && wideIds.isNotEmpty()
+    }
+
+    fun requestUpdate(context: Context, forceEvenIfScreenOff: Boolean = false) {
         val appCtx = context.applicationContext
+        // Skip Glance/WorkManager wakeup entirely if user has not placed any widgets on their home screen
+        if (!hasAnyPlacedWidgets(appCtx)) return
+
+        // Skip periodic progress updates when the phone screen is turned off in a pocket/car
+        if (!forceEvenIfScreenOff) {
+            val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null && !pm.isInteractive) return
+        }
+
         pendingJob?.cancel()
         pendingJob = scope.launch {
             delay(80L)

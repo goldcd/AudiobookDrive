@@ -11,6 +11,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.CommandButton
@@ -50,7 +51,9 @@ data class LiveServicePlaybackSnapshot(
     val activeBookId: String? = null,
     val isPlaying: Boolean = false,
     val positionMs: Long = 0L,
-    val durationMs: Long = 0L
+    val durationMs: Long = 0L,
+    val sleepEndEpochMs: Long? = null,
+    val sleepEndOfChapter: Boolean = false
 )
 
 object PlaybackLiveRegistry {
@@ -93,6 +96,10 @@ class PlaybackService : MediaLibraryService() {
         const val CMD_SKIP_FORWARD = "com.goldcd.audiobookdrive.CMD_SKIP_FORWARD"
         const val CMD_PREV_CHAPTER = "com.goldcd.audiobookdrive.CMD_PREV_CHAPTER"
         const val CMD_NEXT_CHAPTER = "com.goldcd.audiobookdrive.CMD_NEXT_CHAPTER"
+        const val CMD_START_SLEEP_MINUTES = "com.goldcd.audiobookdrive.CMD_START_SLEEP_MINUTES"
+        const val CMD_START_SLEEP_EOC = "com.goldcd.audiobookdrive.CMD_START_SLEEP_EOC"
+        const val CMD_CANCEL_SLEEP = "com.goldcd.audiobookdrive.CMD_CANCEL_SLEEP"
+        const val EXTRA_SLEEP_MINUTES = "sleep_minutes"
 
         fun computeSmartRewindMs(pausedDurationMs: Long): Long {
             return when {
@@ -108,6 +115,11 @@ class PlaybackService : MediaLibraryService() {
     private lateinit var player: ExoPlayer
     private var mediaLibrarySession: MediaLibrarySession? = null
     private var positionSaveJob: Job? = null
+    private var sleepJob: Job? = null
+    private var activeSleepEndEpochMs: Long? = null
+    private var activeSleepEndOfChapter: Boolean = false
+    private var sleepEocBookId: String? = null
+    private var sleepEocStartChapterIndex: Int = -1
     private var lastPauseTimestampMs: Long = 0L
 
     private val repository: LibraryRepository
@@ -126,8 +138,18 @@ class PlaybackService : MediaLibraryService() {
         player = ExoPlayer.Builder(this)
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_LOCAL)
             .setSeekBackIncrementMs(initialSettings.skipBackSec * 1_000L)
             .setSeekForwardIncrementMs(initialSettings.skipForwardSec * 1_000L)
+            .build()
+
+        // Enable low-power hardware audio DSP offload when supported by the device SoC
+        val offloadPrefs = TrackSelectionParameters.AudioOffloadPreferences.Builder()
+            .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED)
+            .build()
+        player.trackSelectionParameters = player.trackSelectionParameters
+            .buildUpon()
+            .setAudioOffloadPreferences(offloadPrefs)
             .build()
 
         player.addListener(object : Player.Listener {
@@ -135,24 +157,30 @@ class PlaybackService : MediaLibraryService() {
                 if (isPlaying) {
                     applySmartRewindOnResumeIfNeeded()
                     startPeriodicPositionPersistence()
+                    if (activeSleepEndOfChapter) {
+                        rescheduleEndOfChapterSleepWatcher()
+                    }
                 } else {
                     lastPauseTimestampMs = System.currentTimeMillis()
                     stopPeriodicPositionPersistence()
                     saveCurrentPosition(RemotePositionSyncPolicy.IMMEDIATE)
                 }
-                publishLiveSnapshotAndRefreshWidgets()
+                publishLiveSnapshotAndRefreshWidgets(forceWidgetEvenIfScreenOff = true)
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 lastPauseTimestampMs = 0L
                 val bookId = mediaItem?.mediaId ?: return
+                if (activeSleepEndOfChapter && bookId != sleepEocBookId) {
+                    cancelServiceSleepTimer()
+                }
                 val savedState = repository.playerState.value.bookStates[bookId]
                 val targetSpeed = savedState?.playbackSpeed
                     ?: repository.playerState.value.settings.defaultPlaybackSpeed
                 if (player.playbackParameters.speed != targetSpeed) {
                     player.playbackParameters = PlaybackParameters(targetSpeed)
                 }
-                publishLiveSnapshotAndRefreshWidgets()
+                publishLiveSnapshotAndRefreshWidgets(forceWidgetEvenIfScreenOff = true)
             }
 
             override fun onPositionDiscontinuity(
@@ -160,14 +188,24 @@ class PlaybackService : MediaLibraryService() {
                 newPosition: Player.PositionInfo,
                 reason: Int
             ) {
-                publishLiveSnapshotAndRefreshWidgets()
+                if (activeSleepEndOfChapter) {
+                    rescheduleEndOfChapterSleepWatcher()
+                }
+                publishLiveSnapshotAndRefreshWidgets(forceWidgetEvenIfScreenOff = false)
+            }
+
+            override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+                if (activeSleepEndOfChapter) {
+                    rescheduleEndOfChapterSleepWatcher()
+                }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
+                    cancelServiceSleepTimer()
                     saveCurrentPosition(RemotePositionSyncPolicy.IMMEDIATE)
                 }
-                publishLiveSnapshotAndRefreshWidgets()
+                publishLiveSnapshotAndRefreshWidgets(forceWidgetEvenIfScreenOff = true)
             }
         })
 
@@ -228,7 +266,7 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    private fun publishLiveSnapshotAndRefreshWidgets() {
+    private fun publishLiveSnapshotAndRefreshWidgets(forceWidgetEvenIfScreenOff: Boolean = false) {
         val currentId = player.currentMediaItem?.mediaId
         val book = currentId?.let { id -> repository.books.value.firstOrNull { it.id == id } }
         val dur = player.duration.takeIf { it > 0 } ?: book?.durationMs ?: 0L
@@ -240,10 +278,134 @@ class PlaybackService : MediaLibraryService() {
                 activeBookId = currentId,
                 isPlaying = effectivelyPlaying,
                 positionMs = player.currentPosition.coerceAtLeast(0L),
-                durationMs = dur
+                durationMs = dur,
+                sleepEndEpochMs = activeSleepEndEpochMs,
+                sleepEndOfChapter = activeSleepEndOfChapter
             )
         )
-        repository.onExternalWidgetRefreshRequested?.invoke()
+        repository.onExternalWidgetRefreshRequested?.invoke(forceWidgetEvenIfScreenOff)
+    }
+
+    // --- Service-Owned Zero-Polling Sleep Timer ---
+
+    private fun startServiceSleepMinutes(minutes: Int) {
+        cancelServiceSleepTimer(publish = false)
+        if (minutes <= 0) {
+            publishLiveSnapshotAndRefreshWidgets(forceWidgetEvenIfScreenOff = false)
+            return
+        }
+        val endEpochMs = System.currentTimeMillis() + minutes * 60_000L
+        activeSleepEndEpochMs = endEpochMs
+        activeSleepEndOfChapter = false
+        publishLiveSnapshotAndRefreshWidgets(forceWidgetEvenIfScreenOff = false)
+
+        sleepJob = serviceScope.launch {
+            val sleepUntilFadeMs = endEpochMs - System.currentTimeMillis() - 5_000L
+            if (sleepUntilFadeMs > 0L) {
+                // Zero CPU wakeups until the final 5-second gentle fade-out window!
+                delay(sleepUntilFadeMs)
+            }
+            while (isActive) {
+                val remaining = endEpochMs - System.currentTimeMillis()
+                if (remaining <= 0L) {
+                    fadeOutAndPauseServicePlayer()
+                    break
+                }
+                if (remaining <= 5_000L && player.isPlaying) {
+                    player.volume = (remaining / 5_000f).coerceIn(0.05f, 1.0f)
+                }
+                delay(250L)
+            }
+        }
+    }
+
+    private fun startServiceSleepEndOfChapter() {
+        cancelServiceSleepTimer(publish = false)
+        val currentId = player.currentMediaItem?.mediaId ?: return
+        val book = repository.books.value.firstOrNull { it.id == currentId } ?: return
+        val curChap = book.chapterAt(player.currentPosition) ?: return
+
+        activeSleepEndEpochMs = null
+        activeSleepEndOfChapter = true
+        sleepEocBookId = book.id
+        sleepEocStartChapterIndex = curChap.index
+        publishLiveSnapshotAndRefreshWidgets(forceWidgetEvenIfScreenOff = false)
+        rescheduleEndOfChapterSleepWatcher()
+    }
+
+    private fun rescheduleEndOfChapterSleepWatcher() {
+        sleepJob?.cancel()
+        sleepJob = null
+        if (!activeSleepEndOfChapter) return
+
+        sleepJob = serviceScope.launch {
+            while (isActive && activeSleepEndOfChapter) {
+                if (!player.isPlaying) {
+                    player.volume = 1.0f
+                    return@launch
+                }
+                val book = sleepEocBookId?.let { id -> repository.books.value.firstOrNull { it.id == id } }
+                    ?: run {
+                        cancelServiceSleepTimer()
+                        return@launch
+                    }
+                val pos = player.currentPosition.coerceAtLeast(0L)
+                val chap = book.chapterAt(pos)
+                if (chap == null ||
+                    chap.index > sleepEocStartChapterIndex ||
+                    (book.durationMs > 0 && pos >= book.durationMs - 600L)
+                ) {
+                    fadeOutAndPauseServicePlayer()
+                    return@launch
+                }
+
+                val speed = player.playbackParameters.speed.coerceAtLeast(0.5f)
+                val realMsToChapEnd = ((chap.endMs - pos).coerceAtLeast(0L) / speed).toLong()
+                if (realMsToChapEnd > 5_250L) {
+                    player.volume = 1.0f
+                    // Sleep cleanly with zero polling until 5 seconds before chapter end!
+                    delay(realMsToChapEnd - 5_000L)
+                } else if (realMsToChapEnd <= 150L) {
+                    fadeOutAndPauseServicePlayer()
+                    return@launch
+                } else {
+                    player.volume = (realMsToChapEnd / 5_000f).coerceIn(0.05f, 1.0f)
+                    delay(200L)
+                }
+            }
+        }
+    }
+
+    private suspend fun fadeOutAndPauseServicePlayer() {
+        if (player.isPlaying) {
+            val startVol = player.volume.coerceIn(0.1f, 1.0f)
+            for (step in 4 downTo 1) {
+                player.volume = (startVol * (step / 5f)).coerceAtLeast(0.04f)
+                delay(140L)
+            }
+            player.pause()
+        }
+        player.volume = 1.0f
+        activeSleepEndEpochMs = null
+        activeSleepEndOfChapter = false
+        sleepEocBookId = null
+        sleepEocStartChapterIndex = -1
+        publishLiveSnapshotAndRefreshWidgets(forceWidgetEvenIfScreenOff = true)
+    }
+
+    private fun cancelServiceSleepTimer(publish: Boolean = true) {
+        sleepJob?.cancel()
+        sleepJob = null
+        if (::player.isInitialized) {
+            player.volume = 1.0f
+        }
+        activeSleepEndEpochMs = null
+        activeSleepEndOfChapter = false
+        sleepEocBookId = null
+        sleepEocStartChapterIndex = -1
+        if (publish && ::player.isInitialized) {
+            publishLiveSnapshotAndRefreshWidgets(forceWidgetEvenIfScreenOff = false)
+        }
     }
 
     private fun applySmartRewindOnResumeIfNeeded() {
@@ -264,13 +426,13 @@ class PlaybackService : MediaLibraryService() {
         positionSaveJob = serviceScope.launch {
             var tick = 0
             while (isActive) {
-                delay(4_000L)
+                delay(15_000L)
                 if (player.isPlaying) {
                     saveCurrentPosition(RemotePositionSyncPolicy.PERIODIC_PLAYBACK)
                     tick++
-                    // Refresh home screen widget progress periodically (~every 20s) without battery drain
-                    if (tick % 5 == 0) {
-                        publishLiveSnapshotAndRefreshWidgets()
+                    // Refresh home screen widget progress once per minute ONLY if screen is interactive
+                    if (tick % 4 == 0) {
+                        publishLiveSnapshotAndRefreshWidgets(forceWidgetEvenIfScreenOff = false)
                     }
                 }
             }
@@ -313,8 +475,9 @@ class PlaybackService : MediaLibraryService() {
     override fun onDestroy() {
         saveCurrentPosition(RemotePositionSyncPolicy.IMMEDIATE)
         stopPeriodicPositionPersistence()
+        cancelServiceSleepTimer(publish = false)
         PlaybackLiveRegistry.clear()
-        repository.onExternalWidgetRefreshRequested?.invoke()
+        repository.onExternalWidgetRefreshRequested?.invoke(true)
         mediaLibrarySession?.run {
             player.release()
             release()
@@ -374,7 +537,7 @@ class PlaybackService : MediaLibraryService() {
         val clamped = if (totalDur > 0) targetPosMs.coerceIn(0L, totalDur) else targetPosMs.coerceAtLeast(0L)
         player.seekTo(clamped)
         saveCurrentPosition(RemotePositionSyncPolicy.IMMEDIATE)
-        publishLiveSnapshotAndRefreshWidgets()
+        publishLiveSnapshotAndRefreshWidgets(forceWidgetEvenIfScreenOff = true)
     }
 
     private fun buildPlayableMediaItem(book: AudiobookEntry): MediaItem {
@@ -438,6 +601,9 @@ class PlaybackService : MediaLibraryService() {
                 .add(SessionCommand(CMD_SKIP_FORWARD, Bundle.EMPTY))
                 .add(SessionCommand(CMD_PREV_CHAPTER, Bundle.EMPTY))
                 .add(SessionCommand(CMD_NEXT_CHAPTER, Bundle.EMPTY))
+                .add(SessionCommand(CMD_START_SLEEP_MINUTES, Bundle.EMPTY))
+                .add(SessionCommand(CMD_START_SLEEP_EOC, Bundle.EMPTY))
+                .add(SessionCommand(CMD_CANCEL_SLEEP, Bundle.EMPTY))
                 .build()
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailableSessionCommands(sessionCommands)
@@ -467,7 +633,7 @@ class PlaybackService : MediaLibraryService() {
                         player.play()
                         repository.updateSettings { it.copy(lastActiveBookId = book.id) }
                     }
-                    publishLiveSnapshotAndRefreshWidgets()
+                    publishLiveSnapshotAndRefreshWidgets(forceWidgetEvenIfScreenOff = true)
                     SessionResult(SessionResult.RESULT_SUCCESS)
                 }
 
@@ -515,6 +681,22 @@ class PlaybackService : MediaLibraryService() {
                             seekWithinLoadedBook(next.startMs, book)
                         }
                     }
+                    SessionResult(SessionResult.RESULT_SUCCESS)
+                }
+
+                CMD_START_SLEEP_MINUTES -> {
+                    val mins = args.getInt(EXTRA_SLEEP_MINUTES, 0)
+                    startServiceSleepMinutes(mins)
+                    SessionResult(SessionResult.RESULT_SUCCESS)
+                }
+
+                CMD_START_SLEEP_EOC -> {
+                    startServiceSleepEndOfChapter()
+                    SessionResult(SessionResult.RESULT_SUCCESS)
+                }
+
+                CMD_CANCEL_SLEEP -> {
+                    cancelServiceSleepTimer()
                     SessionResult(SessionResult.RESULT_SUCCESS)
                 }
 

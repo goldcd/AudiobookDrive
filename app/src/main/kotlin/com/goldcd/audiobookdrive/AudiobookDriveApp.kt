@@ -22,8 +22,8 @@ class AudiobookDriveApp : Application() {
         authManager = GoogleAuthManager(this)
         driveClient = GoogleDriveClient(authManager)
         repository = LibraryRepository(this, authManager, driveClient).also { repo ->
-            repo.onExternalWidgetRefreshRequested = {
-                AudiobookWidgetUpdater.requestUpdate(this@AudiobookDriveApp)
+            repo.onExternalWidgetRefreshRequested = { forceEvenIfScreenOff ->
+                AudiobookWidgetUpdater.requestUpdate(this@AudiobookDriveApp, forceEvenIfScreenOff)
             }
         }
     }

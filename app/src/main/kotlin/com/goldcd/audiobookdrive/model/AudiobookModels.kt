@@ -159,6 +159,7 @@ data class AppSettings(
     val skipForwardSec: Int = 30,
     val skipBackSec: Int = 30,
     val smartRewindEnabled: Boolean = true,
+    val warnOnMobileDataDownload: Boolean = true,
     val defaultPlaybackSpeed: Float = 1.0f,
     val showChapterRemainingTime: Boolean = false,
     val defaultSort: LibrarySortOption = LibrarySortOption.DATE_ADDED,

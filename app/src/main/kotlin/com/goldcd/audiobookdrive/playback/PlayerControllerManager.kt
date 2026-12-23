@@ -2,12 +2,13 @@ package com.goldcd.audiobookdrive.playback
 
 import android.content.ComponentName
 import android.content.Context
-import android.net.Uri
+import android.os.Bundle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
+import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.goldcd.audiobookdrive.data.LibraryRepository
 import com.goldcd.audiobookdrive.data.RemotePositionSyncPolicy
@@ -47,7 +48,7 @@ class PlayerControllerManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var controller: MediaController? = null
     private var tickerJob: Job? = null
-    private var sleepJob: Job? = null
+    private var isUiVisible: Boolean = true
 
     private val _uiState = MutableStateFlow(PlaybackUiState())
     val uiState: StateFlow<PlaybackUiState> = _uiState.asStateFlow()
@@ -57,6 +58,21 @@ class PlayerControllerManager(
             connectMediaController()
             launch { observeBooksForInitialSelection() }
             launch { observeRemotePositionSyncWhenPaused() }
+            launch { observeServiceSleepState() }
+        }
+    }
+
+    /**
+     * Pauses the 500ms UI position ticker completely when MainActivity goes to background / screen
+     * turns off (0 background UI wakeups/hour!), and immediately refreshes when returning.
+     */
+    fun setUiVisible(visible: Boolean) {
+        isUiVisible = visible
+        if (visible) {
+            syncSnapshotFromController()
+            updateTickerState()
+        } else {
+            stopPositionTicker()
         }
     }
 
@@ -70,10 +86,18 @@ class PlayerControllerManager(
         mc.addListener(object : Player.Listener {
             override fun onEvents(player: Player, events: Player.Events) {
                 syncSnapshotFromController()
+                updateTickerState()
             }
         })
-        startPositionTicker()
         syncSnapshotFromController()
+        updateTickerState()
+    }
+
+    private suspend fun observeServiceSleepState() {
+        PlaybackLiveRegistry.snapshot.collectLatest {
+            syncSnapshotFromController()
+            updateTickerState()
+        }
     }
 
     private suspend fun observeBooksForInitialSelection() {
@@ -81,7 +105,6 @@ class PlayerControllerManager(
             val downloaded = books.filter { it.isDownloaded && it.localFilePath != null }
             val currentActive = _uiState.value.activeBook
 
-            // Keep activeBook metadata refreshed if book entry updated, or unload if its local copy was deleted
             if (currentActive != null) {
                 val refreshed = downloaded.firstOrNull { it.id == currentActive.id }
                 if (refreshed != null) {
@@ -94,7 +117,6 @@ class PlayerControllerManager(
                     }
                     return@collectLatest
                 } else {
-                    // Active book's local copy was removed! Stop player and pick next available local book
                     controller?.stop()
                     controller?.clearMediaItems()
                     _uiState.update { PlaybackUiState() }
@@ -112,7 +134,6 @@ class PlayerControllerManager(
     /**
      * When the player is paused and a background/foreground sync pulls a newer listening position
      * from another device via `appDataFolder`, silently updates the paused playhead to match.
-     * Never seeks while actively playing so playback is never interrupted.
      */
     private suspend fun observeRemotePositionSyncWhenPaused() {
         var lastObservedTimestamp = 0L
@@ -139,16 +160,28 @@ class PlayerControllerManager(
         }
     }
 
-    private fun startPositionTicker() {
-        tickerJob?.cancel()
-        tickerJob = scope.launch {
-            while (isActive) {
-                if (controller?.isPlaying == true) {
-                    syncSnapshotFromController()
+    private fun updateTickerState() {
+        val live = PlaybackLiveRegistry.snapshot.value
+        val hasActiveSleepCountdown = live.sleepEndEpochMs != null || live.sleepEndOfChapter
+        val shouldTick = isUiVisible && (controller?.isPlaying == true || hasActiveSleepCountdown)
+
+        if (shouldTick) {
+            if (tickerJob?.isActive != true) {
+                tickerJob = scope.launch {
+                    while (isActive && isUiVisible) {
+                        syncSnapshotFromController()
+                        delay(500L)
+                    }
                 }
-                delay(200L)
             }
+        } else {
+            stopPositionTicker()
         }
+    }
+
+    private fun stopPositionTicker() {
+        tickerJob?.cancel()
+        tickerJob = null
     }
 
     private fun syncSnapshotFromController() {
@@ -158,15 +191,19 @@ class PlayerControllerManager(
             ?: _uiState.value.activeBook
         val pos = mc.currentPosition.coerceAtLeast(0L)
         val dur = mc.duration.takeIf { it > 0 } ?: matchedBook?.durationMs ?: 0L
-        val speed = mc.playbackParameters.speed
+        val speed = mc.playbackParameters.speed.coerceAtLeast(0.5f)
         val chap = matchedBook?.chapterAt(pos)
+        val live = PlaybackLiveRegistry.snapshot.value
+
+        val sleepRemainingMs: Long? = when {
+            live.sleepEndOfChapter && chap != null ->
+                ((chap.endMs - pos).coerceAtLeast(0L) / speed).toLong()
+            live.sleepEndEpochMs != null ->
+                (live.sleepEndEpochMs - System.currentTimeMillis()).coerceAtLeast(0L)
+            else -> null
+        }
 
         _uiState.update { prev ->
-            val eocRemaining = if (prev.sleepEndOfChapter && chap != null) {
-                ((chap.endMs - pos).coerceAtLeast(0L) / speed).toLong()
-            } else {
-                prev.sleepTimerRemainingMs
-            }
             prev.copy(
                 activeBook = matchedBook,
                 isPlaying = mc.isPlaying,
@@ -175,14 +212,14 @@ class PlayerControllerManager(
                 durationMs = dur,
                 playbackSpeed = speed,
                 currentChapter = chap,
-                sleepTimerRemainingMs = eocRemaining
+                sleepTimerRemainingMs = sleepRemainingMs,
+                sleepEndOfChapter = live.sleepEndOfChapter
             )
         }
     }
 
     fun loadBook(book: AudiobookEntry, autoPlay: Boolean) {
         val existingMc = controller
-        // Fast-path: if this book is already loaded in ExoPlayer, keep playback completely uninterrupted!
         if (existingMc != null &&
             existingMc.currentMediaItem?.mediaId == book.id &&
             existingMc.playbackState != Player.STATE_IDLE
@@ -212,7 +249,7 @@ class PlayerControllerManager(
 
         val item = MediaItem.Builder()
             .setMediaId(book.id)
-            .setUri(Uri.fromFile(localFile))
+            .setUri(android.net.Uri.fromFile(localFile))
             .setMediaMetadata(
                 MediaMetadata.Builder()
                     .setTitle(book.title)
@@ -249,7 +286,6 @@ class PlayerControllerManager(
                 return@launch
             }
 
-            // Save outgoing book's exact position before switching
             if (mc.currentMediaItem != null && mc.currentMediaItem?.mediaId != book.id) {
                 val prevId = mc.currentMediaItem?.mediaId
                 val prevBook = repository.books.value.firstOrNull { it.id == prevId }
@@ -332,7 +368,6 @@ class PlayerControllerManager(
         }
         val pos = controller?.currentPosition ?: _uiState.value.positionMs
         val current = book.chapterAt(pos) ?: chapters.first()
-        // If > 4 seconds into current chapter, restart current chapter; else go to previous chapter
         if (pos - current.startMs > 4_000L || current.index <= 0) {
             seekTo(current.startMs)
         } else {
@@ -374,82 +409,25 @@ class PlayerControllerManager(
     }
 
     fun startSleepTimerMinutes(minutes: Int) {
-        cancelSleepTimer()
-        if (minutes <= 0) return
-        val endEpochMs = System.currentTimeMillis() + minutes * 60_000L
-        sleepJob = scope.launch {
-            while (isActive) {
-                val remaining = endEpochMs - System.currentTimeMillis()
-                if (remaining <= 0L) {
-                    fadeOutAndPause()
-                    break
-                }
-                // Gentle 5-second fade-out before sleeping
-                if (remaining <= 5_000L) {
-                    controller?.volume = (remaining / 5_000f).coerceIn(0.05f, 1.0f)
-                }
-                _uiState.update {
-                    it.copy(sleepTimerRemainingMs = remaining, sleepEndOfChapter = false)
-                }
-                delay(500L)
-            }
+        val mc = controller ?: return
+        val args = Bundle().apply {
+            putInt(PlaybackService.EXTRA_SLEEP_MINUTES, minutes)
         }
+        mc.sendCustomCommand(SessionCommand(PlaybackService.CMD_START_SLEEP_MINUTES, Bundle.EMPTY), args)
     }
 
     fun startSleepEndOfChapter() {
-        cancelSleepTimer()
-        val startChapIndex = _uiState.value.currentChapter?.index ?: return
-        _uiState.update { it.copy(sleepEndOfChapter = true) }
-        sleepJob = scope.launch {
-            while (isActive) {
-                val mc = controller
-                val book = _uiState.value.activeBook
-                if (mc != null && book != null) {
-                    val pos = mc.currentPosition
-                    val chap = book.chapterAt(pos)
-                    if (chap != null) {
-                        if (chap.index > startChapIndex || (book.durationMs > 0 && pos >= book.durationMs - 800L)) {
-                            fadeOutAndPause()
-                            break
-                        }
-                        val msToChapEnd = (chap.endMs - pos).coerceAtLeast(0L)
-                        if (msToChapEnd in 1L..5_000L && mc.isPlaying) {
-                            mc.volume = (msToChapEnd / 5_000f).coerceIn(0.05f, 1.0f)
-                        }
-                    }
-                }
-                delay(300L)
-            }
-        }
+        val mc = controller ?: return
+        mc.sendCustomCommand(SessionCommand(PlaybackService.CMD_START_SLEEP_EOC, Bundle.EMPTY), Bundle.EMPTY)
     }
 
     fun cancelSleepTimer() {
-        sleepJob?.cancel()
-        sleepJob = null
-        controller?.volume = 1.0f
-        _uiState.update {
-            it.copy(sleepTimerRemainingMs = null, sleepEndOfChapter = false)
-        }
-    }
-
-    private suspend fun fadeOutAndPause() {
-        val mc = controller
-        if (mc != null && mc.isPlaying) {
-            for (step in 5 downTo 1) {
-                mc.volume = step / 6f
-                delay(180L)
-            }
-            mc.pause()
-        }
-        mc?.volume = 1.0f
-        _uiState.update {
-            it.copy(sleepTimerRemainingMs = null, sleepEndOfChapter = false)
-        }
+        val mc = controller ?: return
+        mc.sendCustomCommand(SessionCommand(PlaybackService.CMD_CANCEL_SLEEP, Bundle.EMPTY), Bundle.EMPTY)
     }
 
     fun release() {
-        tickerJob?.cancel()
-        sleepJob?.cancel()
+        stopPositionTicker()
         controller?.release()
         controller = null
     }

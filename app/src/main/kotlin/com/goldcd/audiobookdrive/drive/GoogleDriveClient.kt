@@ -2,7 +2,9 @@ package com.goldcd.audiobookdrive.drive
 
 import com.goldcd.audiobookdrive.m4b.ByteRangeSource
 import com.goldcd.audiobookdrive.model.DriveFolderItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -365,8 +367,9 @@ class GoogleDriveClient(private val authManager: GoogleAuthManager) {
     }
 
     /**
-     * Streams a remote `.m4b` file from Google Drive to a temporary `.part` file and atomically
-     * renames it on completion. Never modifies or deletes remote Drive files.
+     * Streams a remote `.m4b` file from Google Drive to a temporary `.part` file with automatic
+     * HTTP `Range` resumption across transient network drops, and atomically renames it on
+     * completion. Never modifies or deletes remote Drive files.
      */
     suspend fun downloadM4bFile(
         fileId: String,
@@ -376,43 +379,90 @@ class GoogleDriveClient(private val authManager: GoogleAuthManager) {
     ) {
         destFile.parentFile?.mkdirs()
         val tempFile = File(destFile.parentFile, "${destFile.name}.part")
-        if (tempFile.exists()) tempFile.delete()
+        if (expectedBytes > 0L && tempFile.exists() && tempFile.length() > expectedBytes) {
+            tempFile.delete()
+        }
 
         val url = "$DRIVE_API_BASE/files/$fileId?alt=media&supportsAllDrives=true"
-        try {
-            executeAuthed { token ->
-                Request.Builder()
-                    .url(url)
-                    .header("Authorization", "Bearer $token")
-                    .get()
-                    .build()
-            }.use { resp ->
-                if (!resp.isSuccessful) {
-                    throw IOException("Download failed with HTTP ${resp.code}")
-                }
-                val body = resp.body ?: throw IOException("Empty response body from Google Drive")
-                val total = body.contentLength().takeIf { it > 0 } ?: expectedBytes
+        val maxAttempts = 3
+        var attempt = 0
 
-                withContext(Dispatchers.IO) {
-                    body.byteStream().use { input ->
-                        FileOutputStream(tempFile).use { output ->
-                            val buf = ByteArray(64 * 1024)
-                            var downloaded = 0L
-                            var lastReported = 0L
-                            while (true) {
-                                coroutineContext.ensureActive()
-                                val read = input.read(buf)
-                                if (read == -1) break
-                                output.write(buf, 0, read)
-                                downloaded += read
-                                if (downloaded - lastReported >= 128 * 1024 || downloaded == total) {
-                                    lastReported = downloaded
-                                    onProgress(downloaded, total)
+        try {
+            while (true) {
+                coroutineContext.ensureActive()
+                val existingBytes = if (tempFile.exists()) tempFile.length().coerceAtLeast(0L) else 0L
+                if (expectedBytes > 0L && existingBytes == expectedBytes) {
+                    onProgress(existingBytes, expectedBytes)
+                    break
+                }
+
+                try {
+                    executeAuthed { token ->
+                        val reqBuilder = Request.Builder()
+                            .url(url)
+                            .header("Authorization", "Bearer $token")
+                            .get()
+                        if (existingBytes > 0L) {
+                            reqBuilder.header("Range", "bytes=$existingBytes-")
+                        }
+                        reqBuilder.build()
+                    }.use { resp ->
+                        // HTTP 416 means local .part was already complete or stale; reset and retry once
+                        if (resp.code == 416 && existingBytes > 0L) {
+                            tempFile.delete()
+                            throw IOException("Resetting stale partial download range")
+                        }
+                        if (!resp.isSuccessful && resp.code != 206) {
+                            throw IOException("Download failed with HTTP ${resp.code}")
+                        }
+
+                        val isPartialAppend = resp.code == 206 && existingBytes > 0L
+                        val startOffset = if (isPartialAppend) existingBytes else 0L
+                        val body = resp.body ?: throw IOException("Empty response body from Google Drive")
+                        val remainingLen = body.contentLength()
+                        val total = when {
+                            remainingLen > 0L -> startOffset + remainingLen
+                            expectedBytes > 0L -> expectedBytes
+                            else -> 0L
+                        }
+
+                        withContext(Dispatchers.IO) {
+                            body.byteStream().use { input ->
+                                FileOutputStream(tempFile, isPartialAppend).use { output ->
+                                    val buf = ByteArray(64 * 1024)
+                                    var downloaded = startOffset
+                                    var lastReported = startOffset
+                                    if (startOffset > 0L && total > 0L) {
+                                        onProgress(downloaded, total)
+                                    }
+                                    while (true) {
+                                        coroutineContext.ensureActive()
+                                        val read = input.read(buf)
+                                        if (read == -1) break
+                                        output.write(buf, 0, read)
+                                        downloaded += read
+                                        if (downloaded - lastReported >= 128 * 1024 || (total > 0L && downloaded >= total)) {
+                                            lastReported = downloaded
+                                            onProgress(downloaded, total)
+                                        }
+                                    }
+                                    output.fd.sync()
                                 }
                             }
-                            output.fd.sync()
                         }
                     }
+                    break // Download completed cleanly!
+                } catch (e: CancellationException) {
+                    // Explicit user cancellation / toggle-off cleans up the partial file
+                    tempFile.delete()
+                    throw e
+                } catch (e: Exception) {
+                    attempt++
+                    if (attempt >= maxAttempts) {
+                        // Leave tempFile intact on disk so a future retry can resume from downloaded bytes!
+                        throw e
+                    }
+                    delay(1_200L * attempt)
                 }
             }
 
@@ -421,7 +471,7 @@ class GoogleDriveClient(private val authManager: GoogleAuthManager) {
                 tempFile.copyTo(destFile, overwrite = true)
                 tempFile.delete()
             }
-        } catch (e: Exception) {
+        } catch (e: CancellationException) {
             tempFile.delete()
             throw e
         }

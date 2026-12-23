@@ -74,6 +74,7 @@ fun SettingsScreen(
     onRemoveLibrary: (libraryId: String) -> Unit
 ) {
     var editingLibrary by remember { mutableStateOf<LibraryMount?>(null) }
+    var pendingRemoveLibrary by remember { mutableStateOf<LibraryMount?>(null) }
 
     Scaffold(
         topBar = {
@@ -125,7 +126,7 @@ fun SettingsScreen(
                                 mount = lib,
                                 signedInEmail = settings.accountEmail,
                                 onEdit = { editingLibrary = lib },
-                                onRemove = { onRemoveLibrary(lib.id) }
+                                onRemove = { pendingRemoveLibrary = lib }
                             )
                             if (idx < settings.libraries.lastIndex) {
                                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
@@ -185,8 +186,37 @@ fun SettingsScreen(
                 }
             }
 
-            // 3. Playback Preferences
-            SettingsSectionCard(title = "Playback & Smart Rewind") {
+            // 3. Downloads & Playback Preferences
+            SettingsSectionCard(title = "Downloads & Playback") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Warn on mobile data download",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "Ask for confirmation before downloading audiobooks over mobile data.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.warnOnMobileDataDownload,
+                        onCheckedChange = { enabled ->
+                            onUpdateSettings { it.copy(warnOnMobileDataDownload = enabled) }
+                        }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                HorizontalDivider()
+                Spacer(modifier = Modifier.height(12.dp))
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -260,6 +290,31 @@ fun SettingsScreen(
             onSave = { updatedName, updatedColor ->
                 onEditLibrary(lib.id, updatedName, updatedColor)
                 editingLibrary = null
+            }
+        )
+    }
+
+    pendingRemoveLibrary?.let { lib ->
+        AlertDialog(
+            onDismissRequest = { pendingRemoveLibrary = null },
+            title = { Text("Remove Library") },
+            text = {
+                Text("Remove library \"${lib.displayName}\"?\nBooks already downloaded to this device will remain playable.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onRemoveLibrary(lib.id)
+                        pendingRemoveLibrary = null
+                    }
+                ) {
+                    Text("OK")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRemoveLibrary = null }) {
+                    Text("Cancel")
+                }
             }
         )
     }

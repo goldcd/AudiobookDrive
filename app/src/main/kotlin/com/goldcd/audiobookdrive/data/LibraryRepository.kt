@@ -26,6 +26,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,13 +36,16 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 enum class RemotePositionSyncPolicy {
     IMMEDIATE,
@@ -109,10 +115,10 @@ class LibraryRepository(
     private var periodicCheckpointJob: Job? = null
 
     @Volatile
-    var onExternalWidgetRefreshRequested: (() -> Unit)? = null
+    var onExternalWidgetRefreshRequested: ((Boolean) -> Unit)? = null
 
     private val json = Json {
-        prettyPrint = true
+        prettyPrint = false
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
@@ -166,8 +172,8 @@ class LibraryRepository(
         initialLoadDeferred.await()
     }
 
-    private fun notifyWidgetsChanged() {
-        onExternalWidgetRefreshRequested?.invoke()
+    private fun notifyWidgetsChanged(forceEvenIfScreenOff: Boolean = false) {
+        onExternalWidgetRefreshRequested?.invoke(forceEvenIfScreenOff)
     }
 
     private fun catalogFileNameFor(libraryId: String): String =
@@ -852,51 +858,66 @@ class LibraryRepository(
                     perMountBuckets[mount.id] = mountEntries.toList()
                     _books.value = buildMergedSnapshot()
 
-                    // Extract M4B metadata via partial HTTP Range requests for newly discovered files
+                    // Extract M4B metadata via bounded parallel (4x) HTTP Range requests for newly discovered files
                     val unindexedIndices = mountEntries.indices.filter { !mountEntries[it].isMetadataLoaded }
                     var catalogChanged = unindexedIndices.isNotEmpty() || mountEntries.size != cachedForMount.size
 
-                    unindexedIndices.forEachIndexed { stepIdx, listIndex ->
-                        val item = mountEntries[listIndex]
-                        _syncStatus.value = SyncStatus(
-                            isSyncing = true,
-                            message = "${mount.displayName} (${stepIdx + 1}/${unindexedIndices.size}): ${item.fileName}",
-                            completedCount = stepIdx,
-                            totalCount = unindexedIndices.size
-                        )
+                    if (unindexedIndices.isNotEmpty()) {
+                        val probeSemaphore = Semaphore(4)
+                        val entryUpdateMutex = Mutex()
+                        val completedCounter = AtomicInteger(0)
 
-                        val parsed: ParsedM4bMetadata = runCatching {
-                            val localFile = item.localFilePath?.let(::File)?.takeIf { it.exists() }
-                            val rangeSource = if (localFile != null) {
-                                FileByteRangeSource(localFile)
-                            } else {
-                                driveClient.createRangeSource(
-                                    item.effectiveRemoteFileId ?: item.id,
-                                    item.sizeBytes
-                                )
-                            }
-                            M4bMetadataParser.parse(rangeSource, item.fileName)
-                        }.getOrElse {
-                            M4bMetadataParser.fallbackFromFileName(item.fileName)
+                        coroutineScope {
+                            unindexedIndices.map { listIndex ->
+                                async {
+                                    probeSemaphore.withPermit {
+                                        val item = entryUpdateMutex.withLock { mountEntries[listIndex] }
+                                        val parsed: ParsedM4bMetadata = runCatching {
+                                            val localFile = item.localFilePath?.let(::File)?.takeIf { it.exists() }
+                                            val rangeSource = if (localFile != null) {
+                                                FileByteRangeSource(localFile)
+                                            } else {
+                                                driveClient.createRangeSource(
+                                                    item.effectiveRemoteFileId ?: item.id,
+                                                    item.sizeBytes
+                                                )
+                                            }
+                                            M4bMetadataParser.parse(rangeSource, item.fileName)
+                                        }.getOrElse {
+                                            M4bMetadataParser.fallbackFromFileName(item.fileName)
+                                        }
+
+                                        val (coverFile, thumbB64) = cacheCoverArt(item.id, parsed.coverBytes)
+                                        val enriched = hydrateLocalFiles(
+                                            item.copy(
+                                                title = parsed.title ?: item.title,
+                                                author = parsed.author ?: item.author,
+                                                narrator = parsed.narrator.orEmpty(),
+                                                description = parsed.description.orEmpty(),
+                                                durationMs = parsed.durationMs,
+                                                chapters = parsed.chapters,
+                                                coverCacheFileName = coverFile ?: item.coverCacheFileName,
+                                                coverBase64Thumb = thumbB64 ?: item.coverBase64Thumb,
+                                                isMetadataLoaded = true
+                                            )
+                                        )
+
+                                        val doneNow = completedCounter.incrementAndGet()
+                                        entryUpdateMutex.withLock {
+                                            mountEntries[listIndex] = enriched
+                                            perMountBuckets[mount.id] = mountEntries.toList()
+                                            _books.value = buildMergedSnapshot()
+                                        }
+                                        _syncStatus.value = SyncStatus(
+                                            isSyncing = true,
+                                            message = "${mount.displayName} ($doneNow/${unindexedIndices.size}): ${enriched.title}",
+                                            completedCount = doneNow,
+                                            totalCount = unindexedIndices.size
+                                        )
+                                    }
+                                }
+                            }.awaitAll()
                         }
-
-                        val (coverFile, thumbB64) = cacheCoverArt(item.id, parsed.coverBytes)
-                        val enriched = hydrateLocalFiles(
-                            item.copy(
-                                title = parsed.title ?: item.title,
-                                author = parsed.author ?: item.author,
-                                narrator = parsed.narrator.orEmpty(),
-                                description = parsed.description.orEmpty(),
-                                durationMs = parsed.durationMs,
-                                chapters = parsed.chapters,
-                                coverCacheFileName = coverFile ?: item.coverCacheFileName,
-                                coverBase64Thumb = thumbB64 ?: item.coverBase64Thumb,
-                                isMetadataLoaded = true
-                            )
-                        )
-                        mountEntries[listIndex] = enriched
-                        perMountBuckets[mount.id] = mountEntries.toList()
-                        _books.value = buildMergedSnapshot()
                         catalogChanged = true
                     }
 
@@ -1047,6 +1068,10 @@ class LibraryRepository(
                 if (localFile.exists()) {
                     localFile.delete()
                 }
+                val partFile = File(localFile.parentFile, "${localFile.name}.part")
+                if (partFile.exists()) {
+                    partFile.delete()
+                }
                 val unlinked = isBookUnlinked(book)
                 if (unlinked) {
                     // Remove unlinked book entry since it no longer exists locally or in any mounted library
@@ -1069,6 +1094,8 @@ class LibraryRepository(
     fun cancelDownload(bookId: String) {
         activeDownloads.remove(bookId)?.cancel()
         _downloadProgress.update { it - bookId }
+        val localFile = localAudioFileFor(bookId)
+        File(localFile.parentFile, "${localFile.name}.part").takeIf { it.exists() }?.delete()
     }
 
     fun clearSyncError() {
