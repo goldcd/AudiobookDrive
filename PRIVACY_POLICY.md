@@ -2,7 +2,7 @@
 
 **Last Updated:** December 22, 2026
 
-Audiobook Drive ("the App") is an Android M4B audiobook player developed by GoldCD that connects directly to folders you choose in your Google Drive account.
+Audiobook Drive ("the App") is an Android M4B audiobook player that connects directly to folders you choose in your Google Drive account.
 
 ## 1. Data Accessed & How It Is Used
 
