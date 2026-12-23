@@ -16,3 +16,4 @@ keystore/
 *.jks
 *.keystore
 PLAY_STORE_INSTRUCTIONS.txt
+store_assets/

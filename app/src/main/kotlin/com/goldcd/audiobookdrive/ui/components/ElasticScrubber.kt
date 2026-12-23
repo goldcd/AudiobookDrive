@@ -8,12 +8,13 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.zIndex
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -65,6 +66,7 @@ fun ElasticScrubber(
     durationMs: Long,
     chapters: List<ChapterInfo> = emptyList(),
     baseOffsetMs: Long = 0L,
+    compact: Boolean = false,
     onScrubPreview: ((Long) -> Unit)? = null,
     onScrubCommit: (Long) -> Unit,
     modifier: Modifier = Modifier
@@ -90,7 +92,7 @@ fun ElasticScrubber(
     val directZonePx = with(density) { 24.dp.toPx() }
     val scaleStepPx = with(density) { 40.dp.toPx() }
     val trackHeightPx = with(density) { 6.dp.toPx() }
-    val trackTouchBoxHeight = 52.dp
+    val trackTouchBoxHeight = if (compact) 40.dp else 52.dp
     val trackCenterYPx = with(density) { (trackTouchBoxHeight / 2).toPx() }
 
     val activeDuration = if (isScrubbing) lockedDurationMs.coerceAtLeast(1L) else safeDuration
@@ -102,15 +104,19 @@ fun ElasticScrubber(
     val trackBgColor = MaterialTheme.colorScheme.surfaceVariant
     val tickColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
 
-    Column(
+    Box(
         modifier = modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally
+        contentAlignment = Alignment.Center
     ) {
-        // Live floating precision badge when scrubbing
+        // Live floating precision badge rendered as a zero-layout-shift overlay above the track
         AnimatedVisibility(
             visible = isScrubbing,
             enter = fadeIn(),
-            exit = fadeOut()
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .offset(y = (-38).dp)
+                .zIndex(2f)
         ) {
             val modeLabel = when {
                 currentSpeedRatio >= 0.95f -> "Direct Scrub"
@@ -126,8 +132,7 @@ fun ElasticScrubber(
                 shape = RoundedCornerShape(20.dp),
                 color = MaterialTheme.colorScheme.secondaryContainer,
                 tonalElevation = 4.dp,
-                shadowElevation = 2.dp,
-                modifier = Modifier.padding(bottom = 6.dp)
+                shadowElevation = 2.dp
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),

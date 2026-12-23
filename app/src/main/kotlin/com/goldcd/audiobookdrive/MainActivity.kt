@@ -31,6 +31,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.goldcd.audiobookdrive.ui.AppDestination
@@ -59,6 +61,7 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
     val allBooks by viewModel.allBooks.collectAsStateWithLifecycle()
     val downloadedBooks by viewModel.downloadedBooks.collectAsStateWithLifecycle()
     val unlinkedLocalCount by viewModel.unlinkedLocalBooksCount.collectAsStateWithLifecycle()
+    val localStorageBytes by viewModel.localStorageBytes.collectAsStateWithLifecycle()
     val filteredBooks by viewModel.filteredAndSortedBooks.collectAsStateWithLifecycle()
     val filterState by viewModel.filterState.collectAsStateWithLifecycle()
     val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
@@ -68,6 +71,10 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
 
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
+
+    LifecycleEventEffect(Lifecycle.Event.ON_START) {
+        viewModel.onAppForegrounded()
+    }
 
     val drawerSubtitle = when (val count = syncedState.settings.libraries.size) {
         0 -> "M4B Audiobook Player"
@@ -195,7 +202,7 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
                         totalBooksCount = allBooks.size,
                         downloadedCount = downloadedBooks.size,
                         unlinkedLocalCount = unlinkedLocalCount,
-                        localStorageBytes = viewModel.getLocalStorageBytes(),
+                        localStorageBytes = localStorageBytes,
                         filterState = filterState,
                         bookStates = syncedState.bookStates,
                         downloadProgress = downloadProgress,
@@ -220,26 +227,18 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
                 AppDestination.SETTINGS -> {
                     SettingsScreen(
                         settings = syncedState.settings,
-                        syncStatus = syncStatus,
-                        trackedBooksCount = syncedState.bookStates.size,
-                        packageName = viewModel.getPackageName(),
-                        signingSha1 = viewModel.getSigningSha1(),
-                        exportStateJson = viewModel::exportStateJson,
                         onOpenDrawer = { scope.launch { drawerState.open() } },
                         onSelectTheme = viewModel::setThemePreference,
                         onUpdateSettings = viewModel::updateAppSettings,
                         onOpenDrivePicker = viewModel::openDriveFolderPicker,
                         onEditLibrary = viewModel::updateLibraryMount,
-                        onRemoveLibrary = viewModel::removeLibraryMount,
-                        onBackupJsonNow = viewModel::backupProgressJsonNow
+                        onRemoveLibrary = viewModel::removeLibraryMount
                     )
                 }
             }
 
             DriveFolderPickerDialog(
                 state = driveBrowser,
-                packageName = viewModel.getPackageName(),
-                signingSha1 = viewModel.getSigningSha1(),
                 onDismiss = viewModel::closeDriveFolderPicker,
                 onRetryAuth = viewModel::startGoogleDriveAuth,
                 onConsumePendingIntent = viewModel::consumePendingAuthIntent,

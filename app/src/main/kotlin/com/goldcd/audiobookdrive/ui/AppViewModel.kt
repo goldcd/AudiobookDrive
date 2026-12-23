@@ -111,12 +111,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }.thenBy { it.title.lowercase() }
                 )
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val unlinkedLocalBooksCount: StateFlow<Int> = combine(allBooks, syncedState) { books, state ->
         val mountedIds = state.settings.libraries.map { it.id }.toSet()
         books.count { b -> b.isDownloaded && (b.libraryId == null || b.libraryId !in mountedIds) }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+
+    val localStorageBytes: StateFlow<Long> = combine(allBooks, downloadProgress) { _, _ ->
+        repository.getLocalStorageUsedBytes()
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, repository.getLocalStorageUsedBytes())
 
     val filteredAndSortedBooks: StateFlow<List<AudiobookEntry>> = combine(
         allBooks,
@@ -178,23 +182,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         if (filter.sortAscending) matched.sortedWith(comparator) else matched.sortedWith(comparator.reversed())
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     fun navigateTo(destination: AppDestination) {
         _currentDestination.value = destination
     }
 
+    fun onAppForegrounded() {
+        repository.onAppForegrounded()
+    }
+
     fun getCoverFile(book: AudiobookEntry): File? = repository.getCoverFile(book)
 
     fun isBookUnlinked(book: AudiobookEntry): Boolean = repository.isBookUnlinked(book)
-
-    fun getSigningSha1(): String = app.authManager.getSigningSha1Fingerprint()
-
-    fun getPackageName(): String = app.packageName
-
-    fun getLocalStorageBytes(): Long = repository.getLocalStorageUsedBytes()
-
-    fun exportStateJson(): String = repository.exportPlayerStateJsonString()
 
     // --- Library Filtering & Sorting ---
 
@@ -235,12 +235,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshLibrary() {
         viewModelScope.launch {
             repository.syncLibraryWithRemote(pushOnly = false)
-        }
-    }
-
-    fun backupProgressJsonNow() {
-        viewModelScope.launch {
-            repository.syncLibraryWithRemote(pushOnly = true)
         }
     }
 

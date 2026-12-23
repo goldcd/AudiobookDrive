@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,11 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.CloudSync
-import androidx.compose.material.icons.filled.Code
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderShared
 import androidx.compose.material.icons.filled.Menu
@@ -58,16 +53,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.goldcd.audiobookdrive.model.AppSettings
 import com.goldcd.audiobookdrive.model.LibraryColorPalette
 import com.goldcd.audiobookdrive.model.LibraryMount
-import com.goldcd.audiobookdrive.model.SyncStatus
 import com.goldcd.audiobookdrive.model.ThemePreference
 import com.goldcd.audiobookdrive.ui.DrivePickerTab
 
@@ -75,22 +66,13 @@ import com.goldcd.audiobookdrive.ui.DrivePickerTab
 @Composable
 fun SettingsScreen(
     settings: AppSettings,
-    syncStatus: SyncStatus,
-    trackedBooksCount: Int,
-    packageName: String,
-    signingSha1: String,
-    exportStateJson: () -> String,
     onOpenDrawer: () -> Unit,
     onSelectTheme: (ThemePreference) -> Unit,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onOpenDrivePicker: (DrivePickerTab) -> Unit,
     onEditLibrary: (libraryId: String, newName: String, newColorArgb: Long) -> Unit,
-    onRemoveLibrary: (libraryId: String) -> Unit,
-    onBackupJsonNow: () -> Unit
+    onRemoveLibrary: (libraryId: String) -> Unit
 ) {
-    val clipboard = LocalClipboardManager.current
-    var showJsonPreview by remember { mutableStateOf(false) }
-    var jsonSnapshot by remember { mutableStateOf("") }
     var editingLibrary by remember { mutableStateOf<LibraryMount?>(null) }
 
     Scaffold(
@@ -121,6 +103,15 @@ fun SettingsScreen(
         ) {
             // 1. Audiobook Libraries (My Drive + Shared Libraries)
             SettingsSectionCard(title = "Audiobook Libraries") {
+                if (!settings.accountEmail.isNullOrBlank()) {
+                    Text(
+                        text = "Signed in as ${settings.accountEmail} • Progress syncs automatically",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+
                 if (settings.libraries.isEmpty()) {
                     Text(
                         text = "No libraries connected yet. Add a folder from your Google Drive or a friend's shared library.",
@@ -175,56 +166,7 @@ fun SettingsScreen(
                 }
             }
 
-            // 2. Private App Config & Listening Progress Sync (`appDataFolder`)
-            SettingsSectionCard(title = "Config & Progress Sync") {
-                Text(
-                    text = if (!settings.accountEmail.isNullOrBlank()) {
-                        "Account: ${settings.accountEmail}"
-                    } else {
-                        "Sign in when adding a library to enable cross-device sync."
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Settings, mounted libraries, and listening positions for $trackedBooksCount book${if (trackedBooksCount == 1) "" else "s"} are stored privately in Google Drive's hidden App Data folder — keeping your audiobook folders 100% read-only and safe to share.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = onBackupJsonNow,
-                        enabled = (!settings.accountEmail.isNullOrBlank() || settings.hasConfiguredLibraries) &&
-                            !syncStatus.isSyncing,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Default.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Sync Now")
-                    }
-
-                    OutlinedButton(
-                        onClick = {
-                            jsonSnapshot = exportStateJson()
-                            showJsonPreview = true
-                        },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("View JSON")
-                    }
-                }
-            }
-
-            // 3. Appearance / Theme
+            // 2. Appearance / Theme
             SettingsSectionCard(title = "Appearance") {
                 Text(
                     text = "Color Mode",
@@ -243,7 +185,7 @@ fun SettingsScreen(
                 }
             }
 
-            // 4. Playback Preferences
+            // 3. Playback Preferences
             SettingsSectionCard(title = "Playback & Smart Rewind") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -308,61 +250,6 @@ fun SettingsScreen(
                     }
                 }
             }
-
-            // 5. Android Auto & OAuth Developer Details
-            SettingsSectionCard(title = "Android Auto & OAuth Details") {
-                Row(
-                    verticalAlignment = Alignment.Top,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.DirectionsCar,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                    Column {
-                        Text(
-                            text = "Android Auto Ready — Downloaded books appear under Continue Listening & Downloaded Books on your car display.",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Tip for non-Play-Store installs: In your phone's Android Auto settings, tap Version 10× to unlock Developer Mode, open ⋮ → Developer settings, and enable \"Unknown sources\".",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-                HorizontalDivider()
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Text(
-                    text = "Google Cloud OAuth Registration (Android Client ID)",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "Package: $packageName\nSHA-1: $signingSha1",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(
-                        onClick = {
-                            clipboard.setText(AnnotatedString("Package: $packageName\nSHA-1: $signingSha1"))
-                        }
-                    ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "Copy OAuth info")
-                    }
-                }
-            }
         }
     }
 
@@ -373,41 +260,6 @@ fun SettingsScreen(
             onSave = { updatedName, updatedColor ->
                 onEditLibrary(lib.id, updatedName, updatedColor)
                 editingLibrary = null
-            }
-        )
-    }
-
-    if (showJsonPreview) {
-        AlertDialog(
-            onDismissRequest = { showJsonPreview = false },
-            title = { Text("audiobookdrive_state.json") },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 380.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    Text(
-                        text = jsonSnapshot,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        clipboard.setText(AnnotatedString(jsonSnapshot))
-                    }
-                ) {
-                    Text("Copy JSON")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showJsonPreview = false }) {
-                    Text("Close")
-                }
             }
         )
     }
@@ -426,7 +278,7 @@ private fun LibraryMountRow(
 
     val metaParts = buildList {
         add(mount.provider.label)
-        if (isOtherOwner && ownerDisplay != null) {
+        if (isOtherOwner) {
             add("Shared by $ownerDisplay")
         }
         if (mount.folderPath.isNotBlank()) {

@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -54,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -104,7 +106,33 @@ fun ManageLibraryScreen(
     val librariesById = remember(settings.libraries) {
         settings.libraries.associateBy { it.id }
     }
+    val listState = rememberLazyListState()
+    var pendingScrollToTopAfterRefresh by remember { mutableStateOf(false) }
     var pendingUnlinkedDeleteBook by remember { mutableStateOf<AudiobookEntry?>(null) }
+
+    // Scroll to index 0 whenever sort/library filter changes so the top result is immediately visible
+    LaunchedEffect(
+        filterState.sortOption,
+        filterState.sortAscending,
+        filterState.selectedLibraryId
+    ) {
+        if (books.isNotEmpty()) {
+            listState.scrollToItem(0)
+        }
+    }
+
+    // Compose LazyColumn anchors scroll by item key, which can hide newly inserted top items above
+    // the viewport after Refresh. Scroll back to index 0 as new top items arrive or Refresh finishes!
+    LaunchedEffect(syncStatus.isSyncing, books.firstOrNull()?.id, books.size) {
+        if (pendingScrollToTopAfterRefresh) {
+            if (books.isNotEmpty()) {
+                listState.scrollToItem(0)
+            }
+            if (!syncStatus.isSyncing) {
+                pendingScrollToTopAfterRefresh = false
+            }
+        }
+    }
 
     val subtitleText = when {
         settings.libraries.size == 1 -> settings.libraries.first().displayName
@@ -139,7 +167,10 @@ fun ManageLibraryScreen(
                 },
                 actions = {
                     IconButton(
-                        onClick = onRefreshLibrary,
+                        onClick = {
+                            pendingScrollToTopAfterRefresh = true
+                            onRefreshLibrary()
+                        },
                         enabled = !syncStatus.isSyncing &&
                             (settings.hasConfiguredLibraries || !settings.accountEmail.isNullOrBlank())
                     ) {
@@ -416,6 +447,7 @@ fun ManageLibraryScreen(
                 }
             } else {
                 LazyColumn(
+                    state = listState,
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()

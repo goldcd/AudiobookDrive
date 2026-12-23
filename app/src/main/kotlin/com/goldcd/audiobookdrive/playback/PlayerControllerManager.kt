@@ -10,6 +10,7 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.goldcd.audiobookdrive.data.LibraryRepository
+import com.goldcd.audiobookdrive.data.RemotePositionSyncPolicy
 import com.goldcd.audiobookdrive.model.AudiobookEntry
 import com.goldcd.audiobookdrive.model.ChapterInfo
 import kotlinx.coroutines.CoroutineScope
@@ -54,7 +55,8 @@ class PlayerControllerManager(
     init {
         scope.launch {
             connectMediaController()
-            observeBooksForInitialSelection()
+            launch { observeBooksForInitialSelection() }
+            launch { observeRemotePositionSyncWhenPaused() }
         }
     }
 
@@ -103,6 +105,36 @@ class PlayerControllerManager(
                 val preferredId = repository.playerState.value.settings.lastActiveBookId
                 val candidate = downloaded.firstOrNull { it.id == preferredId } ?: downloaded.first()
                 loadBook(candidate, autoPlay = false)
+            }
+        }
+    }
+
+    /**
+     * When the player is paused and a background/foreground sync pulls a newer listening position
+     * from another device via `appDataFolder`, silently updates the paused playhead to match.
+     * Never seeks while actively playing so playback is never interrupted.
+     */
+    private suspend fun observeRemotePositionSyncWhenPaused() {
+        var lastObservedTimestamp = 0L
+        repository.playerState.collectLatest { synced ->
+            val mc = controller ?: return@collectLatest
+            if (mc.isPlaying) return@collectLatest
+            val book = _uiState.value.activeBook ?: return@collectLatest
+            val remoteBookState = synced.bookStates[book.id] ?: return@collectLatest
+            if (remoteBookState.lastPlayedEpochMs <= lastObservedTimestamp) return@collectLatest
+            lastObservedTimestamp = remoteBookState.lastPlayedEpochMs
+
+            val currentPos = mc.currentPosition.coerceAtLeast(0L)
+            if (kotlin.math.abs(remoteBookState.positionMs - currentPos) > 2_000L &&
+                mc.currentMediaItem?.mediaId == book.id
+            ) {
+                mc.seekTo(remoteBookState.positionMs)
+                _uiState.update {
+                    it.copy(
+                        positionMs = remoteBookState.positionMs,
+                        currentChapter = book.chapterAt(remoteBookState.positionMs)
+                    )
+                }
             }
         }
     }
@@ -227,7 +259,7 @@ class PlayerControllerManager(
                         positionMs = mc.currentPosition,
                         durationMs = mc.duration.takeIf { it > 0 } ?: prevBook.durationMs,
                         playbackSpeed = mc.playbackParameters.speed,
-                        immediateRemoteSync = true
+                        syncPolicy = RemotePositionSyncPolicy.IMMEDIATE
                     )
                 }
             }
@@ -280,7 +312,7 @@ class PlayerControllerManager(
                     positionMs = clamped,
                     durationMs = dur,
                     playbackSpeed = _uiState.value.playbackSpeed,
-                    immediateRemoteSync = false
+                    syncPolicy = RemotePositionSyncPolicy.DEBOUNCED_SEEK
                 )
             }
         }
@@ -335,7 +367,7 @@ class PlayerControllerManager(
                     positionMs = controller?.currentPosition ?: _uiState.value.positionMs,
                     durationMs = _uiState.value.durationMs,
                     playbackSpeed = clamped,
-                    immediateRemoteSync = false
+                    syncPolicy = RemotePositionSyncPolicy.DEBOUNCED_SEEK
                 )
             }
         }

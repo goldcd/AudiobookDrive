@@ -23,6 +23,7 @@ import androidx.media3.session.SessionResult
 import com.goldcd.audiobookdrive.AudiobookDriveApp
 import com.goldcd.audiobookdrive.MainActivity
 import com.goldcd.audiobookdrive.data.LibraryRepository
+import com.goldcd.audiobookdrive.data.RemotePositionSyncPolicy
 import com.goldcd.audiobookdrive.model.AudiobookEntry
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
@@ -137,7 +138,7 @@ class PlaybackService : MediaLibraryService() {
                 } else {
                     lastPauseTimestampMs = System.currentTimeMillis()
                     stopPeriodicPositionPersistence()
-                    saveCurrentPosition(immediateRemoteSync = true)
+                    saveCurrentPosition(RemotePositionSyncPolicy.IMMEDIATE)
                 }
                 publishLiveSnapshotAndRefreshWidgets()
             }
@@ -164,7 +165,7 @@ class PlaybackService : MediaLibraryService() {
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
-                    saveCurrentPosition(immediateRemoteSync = true)
+                    saveCurrentPosition(RemotePositionSyncPolicy.IMMEDIATE)
                 }
                 publishLiveSnapshotAndRefreshWidgets()
             }
@@ -265,7 +266,7 @@ class PlaybackService : MediaLibraryService() {
             while (isActive) {
                 delay(4_000L)
                 if (player.isPlaying) {
-                    saveCurrentPosition(immediateRemoteSync = false)
+                    saveCurrentPosition(RemotePositionSyncPolicy.PERIODIC_PLAYBACK)
                     tick++
                     // Refresh home screen widget progress periodically (~every 20s) without battery drain
                     if (tick % 5 == 0) {
@@ -281,7 +282,7 @@ class PlaybackService : MediaLibraryService() {
         positionSaveJob = null
     }
 
-    private fun saveCurrentPosition(immediateRemoteSync: Boolean) {
+    private fun saveCurrentPosition(syncPolicy: RemotePositionSyncPolicy) {
         val currentId = player.currentMediaItem?.mediaId ?: return
         val book = repository.books.value.firstOrNull { it.id == currentId } ?: return
         val pos = player.currentPosition.coerceAtLeast(0L)
@@ -293,7 +294,7 @@ class PlaybackService : MediaLibraryService() {
                 positionMs = pos,
                 durationMs = dur,
                 playbackSpeed = speed,
-                immediateRemoteSync = immediateRemoteSync
+                syncPolicy = syncPolicy
             )
         }
     }
@@ -303,14 +304,14 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        saveCurrentPosition(immediateRemoteSync = true)
+        saveCurrentPosition(RemotePositionSyncPolicy.IMMEDIATE)
         if (!player.playWhenReady || player.mediaItemCount == 0) {
             stopSelf()
         }
     }
 
     override fun onDestroy() {
-        saveCurrentPosition(immediateRemoteSync = true)
+        saveCurrentPosition(RemotePositionSyncPolicy.IMMEDIATE)
         stopPeriodicPositionPersistence()
         PlaybackLiveRegistry.clear()
         repository.onExternalWidgetRefreshRequested?.invoke()
@@ -372,7 +373,7 @@ class PlaybackService : MediaLibraryService() {
         val totalDur = player.duration.takeIf { it > 0 } ?: book.durationMs
         val clamped = if (totalDur > 0) targetPosMs.coerceIn(0L, totalDur) else targetPosMs.coerceAtLeast(0L)
         player.seekTo(clamped)
-        saveCurrentPosition(immediateRemoteSync = true)
+        saveCurrentPosition(RemotePositionSyncPolicy.IMMEDIATE)
         publishLiveSnapshotAndRefreshWidgets()
     }
 

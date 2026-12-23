@@ -62,7 +62,7 @@ class GoogleAuthManager(private val context: Context) {
         } catch (e: Exception) {
             val raw = e.localizedMessage ?: "Google Drive authorization failed (${e.javaClass.simpleName})."
             val friendly = if (raw.contains("UNREGISTERED_ON_API_CONSOLE", ignoreCase = true) || raw.contains("28477")) {
-                "OAuth Client ID not registered in Google Cloud Console yet for ${context.packageName}. Expand 'Need Google Cloud OAuth Client ID?' below to copy your Package & SHA-1."
+                "Google Sign-In could not verify this app build yet. Please check your Google Play update or try again in a few minutes."
             } else {
                 raw
             }

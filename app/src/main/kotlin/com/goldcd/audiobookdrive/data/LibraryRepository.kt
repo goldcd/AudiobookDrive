@@ -41,6 +41,12 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
+enum class RemotePositionSyncPolicy {
+    IMMEDIATE,
+    DEBOUNCED_SEEK,
+    PERIODIC_PLAYBACK
+}
+
 class LibraryRepository(
     private val context: Context,
     val authManager: GoogleAuthManager,
@@ -95,7 +101,12 @@ class LibraryRepository(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val diskMutex = Mutex()
     private val syncMutex = Mutex()
+    private val stateSyncMutex = Mutex()
     private val initialLoadDeferred = CompletableDeferred<Unit>()
+
+    @Volatile
+    private var lastRemoteStateSyncEpochMs: Long = 0L
+    private var periodicCheckpointJob: Job? = null
 
     @Volatile
     var onExternalWidgetRefreshRequested: (() -> Unit)? = null
@@ -368,7 +379,7 @@ class LibraryRepository(
         positionMs: Long,
         durationMs: Long,
         playbackSpeed: Float,
-        immediateRemoteSync: Boolean = false
+        syncPolicy: RemotePositionSyncPolicy = RemotePositionSyncPolicy.DEBOUNCED_SEEK
     ) {
         val now = System.currentTimeMillis()
         val resolvedDuration = durationMs.takeIf { it > 0 } ?: book.durationMs
@@ -392,11 +403,23 @@ class LibraryRepository(
             )
         }
         persistStateLocally()
-        if (immediateRemoteSync) {
-            notifyWidgetsChanged()
-            scheduleRemoteStateBackup(delayMs = 300L)
-        } else {
-            scheduleRemoteStateBackup(delayMs = 15_000L)
+        when (syncPolicy) {
+            RemotePositionSyncPolicy.IMMEDIATE -> {
+                notifyWidgetsChanged()
+                scheduleRemoteStateBackup(delayMs = 300L)
+            }
+            RemotePositionSyncPolicy.DEBOUNCED_SEEK -> {
+                scheduleRemoteStateBackup(delayMs = 8_000L)
+            }
+            RemotePositionSyncPolicy.PERIODIC_PLAYBACK -> {
+                // Non-chatty 10-minute safety checkpoint during continuous playback
+                val elapsedSinceLastSync = now - lastRemoteStateSyncEpochMs
+                if (elapsedSinceLastSync >= 10 * 60_000L && periodicCheckpointJob?.isActive != true) {
+                    periodicCheckpointJob = scope.launch {
+                        runCatching { syncStateWithAppDataFolder() }
+                    }
+                }
+            }
         }
     }
 
@@ -481,26 +504,54 @@ class LibraryRepository(
     }
 
     /**
+     * Triggered when the app returns to the foreground so listening progress or library changes
+     * made on another device are automatically pulled and merged without needing a manual sync button.
+     */
+    fun onAppForegrounded() {
+        scope.launch {
+            awaitInitialLoad()
+            val settings = _playerState.value.settings
+            if (!settings.hasConfiguredLibraries && settings.accountEmail.isNullOrBlank()) return@launch
+            if (_syncStatus.value.isSyncing) return@launch
+            if (System.currentTimeMillis() - lastRemoteStateSyncEpochMs < 20_000L) return@launch
+
+            val beforeLibIds = settings.libraries.map { it.id }
+            runCatching {
+                syncStateWithAppDataFolder()
+            }.onSuccess {
+                val afterLibIds = _playerState.value.settings.libraries.map { it.id }
+                if (afterLibIds != beforeLibIds && afterLibIds.isNotEmpty()) {
+                    syncLibraryWithRemote(pushOnly = false)
+                }
+            }
+        }
+    }
+
+    /**
      * Reads `audiobookdrive_state.json` from Google Drive's hidden `appDataFolder` (falling back
      * once to a user-owned legacy My Drive state file if `appDataFolder` is brand-new), merges
      * settings & per-book listening progress, and writes the merged state back to `appDataFolder`.
      */
     private suspend fun syncStateWithAppDataFolder() {
-        var remoteRaw = driveClient.readAppDataJson(STATE_JSON_FILENAME)
-        if (remoteRaw.isNullOrBlank()) {
-            // One-time read-only migration from legacy v1 My Drive file if user is upgrading/reinstalling
-            remoteRaw = driveClient.readLegacyMyDriveJsonOnce(STATE_JSON_FILENAME)
-        }
-        if (!remoteRaw.isNullOrBlank()) {
-            runCatching {
-                json.decodeFromString<SyncedPlayerState>(remoteRaw)
-            }.onSuccess { remoteDecoded ->
-                val merged = mergePlayerStates(_playerState.value, remoteDecoded)
-                _playerState.value = merged
-                persistStateLocally()
+        stateSyncMutex.withLock {
+            var remoteRaw = driveClient.readAppDataJson(STATE_JSON_FILENAME)
+            if (remoteRaw.isNullOrBlank()) {
+                // One-time read-only migration from legacy v1 My Drive file if user is upgrading/reinstalling
+                remoteRaw = driveClient.readLegacyMyDriveJsonOnce(STATE_JSON_FILENAME)
             }
+            if (!remoteRaw.isNullOrBlank()) {
+                runCatching {
+                    json.decodeFromString<SyncedPlayerState>(remoteRaw)
+                }.onSuccess { remoteDecoded ->
+                    val merged = mergePlayerStates(_playerState.value, remoteDecoded)
+                    _playerState.value = merged
+                    persistStateLocally()
+                    notifyWidgetsChanged()
+                }
+            }
+            driveClient.writeAppDataJson(STATE_JSON_FILENAME, json.encodeToString(_playerState.value))
+            lastRemoteStateSyncEpochMs = System.currentTimeMillis()
         }
-        driveClient.writeAppDataJson(STATE_JSON_FILENAME, json.encodeToString(_playerState.value))
     }
 
     // --- Library Mount Management ---
@@ -674,10 +725,36 @@ class LibraryRepository(
                 val existingById = HashMap<String, AudiobookEntry>()
                 _books.value.forEach { existingById[it.id] = it }
 
-                val assembledBooks = LinkedHashMap<String, AudiobookEntry>()
+                // Pre-seed per-library buckets with currently displayed books so progressive updates
+                // never hide Library B's books while Library A is still scanning!
+                val perMountBuckets = LinkedHashMap<String, List<AudiobookEntry>>()
+                for (lib in libraries) {
+                    perMountBuckets[lib.id] = _books.value.filter { it.libraryId == lib.id }
+                }
+
+                fun buildMergedSnapshot(): List<AudiobookEntry> {
+                    val deduped = LinkedHashMap<String, AudiobookEntry>()
+                    for (lib in libraries) {
+                        for (entry in perMountBuckets[lib.id].orEmpty()) {
+                            if (!deduped.containsKey(entry.id)) {
+                                deduped[entry.id] = entry
+                            }
+                        }
+                    }
+                    for ((id, oldBook) in existingById) {
+                        if (!deduped.containsKey(id)) {
+                            val localFile = oldBook.localFilePath?.let(::File)
+                            if (isBookUnlinked(oldBook) && oldBook.isDownloaded && localFile != null && localFile.exists()) {
+                                deduped[id] = hydrateLocalFiles(oldBook.copy(libraryId = null))
+                            }
+                        }
+                    }
+                    return deduped.values.toList()
+                }
+
                 val mountErrors = HashMap<String, String?>()
 
-                // 2. Scan each mounted library with fault isolation
+                // 2. Scan each mounted library with fault isolation and live progressive UI emission
                 libraries.forEachIndexed { libIdx, mount ->
                     _syncStatus.value = SyncStatus(
                         isSyncing = true,
@@ -726,13 +803,10 @@ class LibraryRepository(
                             ?: "Unable to access library folder."
                         mountErrors[mount.id] = errText
                         // Preserve previously known cached books for this mount so transient failure doesn't wipe them
-                        for ((id, cachedEntry) in cachedForMount) {
-                            if (!assembledBooks.containsKey(id)) {
-                                assembledBooks[id] = hydrateLocalFiles(
-                                    cachedEntry.copy(libraryId = mount.id, provider = mount.provider)
-                                )
-                            }
+                        perMountBuckets[mount.id] = cachedForMount.values.map { cachedEntry ->
+                            hydrateLocalFiles(cachedEntry.copy(libraryId = mount.id, provider = mount.provider))
                         }
+                        _books.value = buildMergedSnapshot()
                         return@forEachIndexed
                     }
 
@@ -773,6 +847,10 @@ class LibraryRepository(
                             )
                         }
                     }.toMutableList()
+
+                    // Emit discovered files immediately so new/removed books show up right away
+                    perMountBuckets[mount.id] = mountEntries.toList()
+                    _books.value = buildMergedSnapshot()
 
                     // Extract M4B metadata via partial HTTP Range requests for newly discovered files
                     val unindexedIndices = mountEntries.indices.filter { !mountEntries[it].isMetadataLoaded }
@@ -817,6 +895,8 @@ class LibraryRepository(
                             )
                         )
                         mountEntries[listIndex] = enriched
+                        perMountBuckets[mount.id] = mountEntries.toList()
+                        _books.value = buildMergedSnapshot()
                         catalogChanged = true
                     }
 
@@ -826,25 +906,9 @@ class LibraryRepository(
                             driveClient.writeAppDataJson(catFileName, encodedCat)
                         }
                     }
-
-                    for (entry in mountEntries) {
-                        if (!assembledBooks.containsKey(entry.id)) {
-                            assembledBooks[entry.id] = entry
-                        }
-                    }
                 }
 
-                // 3. Retain any unlinked local-only downloaded books not present in any mounted library
-                for ((id, oldBook) in existingById) {
-                    if (!assembledBooks.containsKey(id)) {
-                        val localFile = oldBook.localFilePath?.let(::File)
-                        if (isBookUnlinked(oldBook) && oldBook.isDownloaded && localFile != null && localFile.exists()) {
-                            assembledBooks[id] = hydrateLocalFiles(oldBook.copy(libraryId = null))
-                        }
-                    }
-                }
-
-                val finalBooks = assembledBooks.values.toList()
+                val finalBooks = buildMergedSnapshot()
                 _books.value = finalBooks
                 persistUnlinkedLocalBooks(finalBooks)
 
