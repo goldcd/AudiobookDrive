@@ -7,6 +7,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -61,6 +62,7 @@ import com.goldcd.audiobookdrive.model.LibraryColorPalette
 import com.goldcd.audiobookdrive.model.LibraryMount
 import com.goldcd.audiobookdrive.model.ThemePreference
 import com.goldcd.audiobookdrive.ui.DrivePickerTab
+import com.goldcd.audiobookdrive.ui.theme.LocalIsCompactScreen
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -75,6 +77,7 @@ fun SettingsScreen(
 ) {
     var editingLibrary by remember { mutableStateOf<LibraryMount?>(null) }
     var pendingRemoveLibrary by remember { mutableStateOf<LibraryMount?>(null) }
+    val isCompact = LocalIsCompactScreen.current
 
     Scaffold(
         topBar = {
@@ -88,7 +91,9 @@ fun SettingsScreen(
                     Text(
                         text = "Settings",
                         style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             )
@@ -99,8 +104,8 @@ fun SettingsScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+                .padding(if (isCompact) 10.dp else 16.dp),
+            verticalArrangement = Arrangement.spacedBy(if (isCompact) 12.dp else 16.dp)
         ) {
             // 1. Audiobook Libraries (My Drive + Shared Libraries)
             SettingsSectionCard(title = "Audiobook Libraries") {
@@ -149,20 +154,22 @@ fun SettingsScreen(
                 ) {
                     Button(
                         onClick = { onOpenDrivePicker(DrivePickerTab.MY_DRIVE) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Add Folder")
+                        Text("Add Folder", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
 
                     OutlinedButton(
                         onClick = { onOpenDrivePicker(DrivePickerTab.SHARED_WITH_ME) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(Icons.Default.FolderShared, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Add Shared")
+                        Text("Add Shared", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -175,12 +182,17 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(modifier = Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     ThemePreference.entries.forEach { pref ->
                         FilterChip(
                             selected = settings.theme == pref,
                             onClick = { onSelectTheme(pref) },
-                            label = { Text(pref.label) }
+                            label = { Text(pref.label, maxLines = 1, softWrap = false) }
                         )
                     }
                 }
@@ -209,7 +221,8 @@ fun SettingsScreen(
                         checked = settings.warnOnMobileDataDownload,
                         onCheckedChange = { enabled ->
                             onUpdateSettings { it.copy(warnOnMobileDataDownload = enabled) }
-                        }
+                        },
+                        modifier = Modifier.padding(start = 12.dp)
                     )
                 }
 
@@ -238,7 +251,8 @@ fun SettingsScreen(
                         checked = settings.smartRewindEnabled,
                         onCheckedChange = { enabled ->
                             onUpdateSettings { it.copy(smartRewindEnabled = enabled) }
-                        }
+                        },
+                        modifier = Modifier.padding(start = 12.dp)
                     )
                 }
 
@@ -252,12 +266,17 @@ fun SettingsScreen(
                     fontWeight = FontWeight.Medium
                 )
                 Spacer(modifier = Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     listOf(10, 15, 30, 45).forEach { sec ->
                         FilterChip(
                             selected = settings.skipBackSec == sec,
                             onClick = { onUpdateSettings { it.copy(skipBackSec = sec) } },
-                            label = { Text("${sec}s") }
+                            label = { Text("${sec}s", maxLines = 1, softWrap = false) }
                         )
                     }
                 }
@@ -270,12 +289,17 @@ fun SettingsScreen(
                     fontWeight = FontWeight.Medium
                 )
                 Spacer(modifier = Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     listOf(15, 30, 45, 60).forEach { sec ->
                         FilterChip(
                             selected = settings.skipForwardSec == sec,
                             onClick = { onUpdateSettings { it.copy(skipForwardSec = sec) } },
-                            label = { Text("${sec}s") }
+                            label = { Text("${sec}s", maxLines = 1, softWrap = false) }
                         )
                     }
                 }

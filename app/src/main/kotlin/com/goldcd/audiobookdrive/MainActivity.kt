@@ -7,9 +7,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.LibraryMusic
@@ -97,7 +98,11 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
         ModalNavigationDrawer(
             drawerState = drawerState,
             drawerContent = {
-                ModalDrawerSheet(modifier = Modifier.width(300.dp)) {
+                ModalDrawerSheet(
+                    modifier = Modifier
+                        .fillMaxWidth(0.82f)
+                        .widthIn(max = 300.dp)
+                ) {
                     Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 20.dp)) {
                         Text(
                             text = "Audiobook Drive",

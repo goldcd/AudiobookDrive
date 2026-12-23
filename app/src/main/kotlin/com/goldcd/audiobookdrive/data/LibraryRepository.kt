@@ -739,15 +739,41 @@ class LibraryRepository(
                 }
 
                 fun buildMergedSnapshot(): List<AudiobookEntry> {
+                    val liveById = _books.value.associateBy { it.id }
                     val deduped = LinkedHashMap<String, AudiobookEntry>()
                     for (lib in libraries) {
                         for (entry in perMountBuckets[lib.id].orEmpty()) {
                             if (!deduped.containsKey(entry.id)) {
-                                deduped[entry.id] = entry
+                                val live = liveById[entry.id]
+                                val reconciled = if (live != null) {
+                                    val base = if (!entry.isMetadataLoaded && live.isMetadataLoaded) {
+                                        entry.copy(
+                                            title = live.title,
+                                            author = live.author,
+                                            narrator = live.narrator,
+                                            description = live.description,
+                                            durationMs = live.durationMs,
+                                            chapters = live.chapters,
+                                            coverCacheFileName = live.coverCacheFileName ?: entry.coverCacheFileName,
+                                            coverBase64Thumb = live.coverBase64Thumb ?: entry.coverBase64Thumb,
+                                            isMetadataLoaded = true
+                                        )
+                                    } else {
+                                        entry
+                                    }
+                                    base.copy(
+                                        isDownloaded = live.isDownloaded,
+                                        localFilePath = live.localFilePath,
+                                        coverCacheFileName = live.coverCacheFileName ?: base.coverCacheFileName
+                                    )
+                                } else {
+                                    entry
+                                }
+                                deduped[entry.id] = reconciled
                             }
                         }
                     }
-                    for ((id, oldBook) in existingById) {
+                    for ((id, oldBook) in (existingById + liveById)) {
                         if (!deduped.containsKey(id)) {
                             val localFile = oldBook.localFilePath?.let(::File)
                             if (isBookUnlinked(oldBook) && oldBook.isDownloaded && localFile != null && localFile.exists()) {
@@ -929,7 +955,7 @@ class LibraryRepository(
                     }
                 }
 
-                val finalBooks = buildMergedSnapshot()
+                val finalBooks = buildMergedSnapshot().map { hydrateLocalFiles(it) }
                 _books.value = finalBooks
                 persistUnlinkedLocalBooks(finalBooks)
 

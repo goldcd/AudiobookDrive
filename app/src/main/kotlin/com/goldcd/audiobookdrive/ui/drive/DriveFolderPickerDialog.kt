@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Cloud
@@ -93,9 +94,9 @@ fun DriveFolderPickerDialog(
             tonalElevation = 6.dp,
             modifier = Modifier
                 .fillMaxWidth(0.94f)
-                .padding(vertical = 16.dp)
+                .padding(vertical = 12.dp)
         ) {
-            Column(modifier = Modifier.padding(20.dp)) {
+            Column(modifier = Modifier.padding(18.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -109,7 +110,9 @@ fun DriveFolderPickerDialog(
                         Text(
                             text = "Add Google Drive Library",
                             style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                         if (!state.signedInEmail.isNullOrBlank()) {
                             Text(
@@ -195,7 +198,7 @@ fun DriveFolderPickerDialog(
                                         }
                                         Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
                                     },
-                                    label = { Text(tab.label) }
+                                    label = { Text(tab.label, maxLines = 1, softWrap = false) }
                                 )
                             }
                         }
@@ -203,6 +206,11 @@ fun DriveFolderPickerDialog(
                         Spacer(modifier = Modifier.height(8.dp))
 
                         if (state.activeTab == DrivePickerTab.PASTE_LINK) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .verticalScroll(rememberScrollState())
+                            ) {
                             Text(
                                 text = "If a friend sent you a Google Drive folder link (e.g. \"Anyone with the link can view\"), paste it below to add their library directly:",
                                 style = MaterialTheme.typography.bodySmall,
@@ -213,8 +221,8 @@ fun DriveFolderPickerDialog(
                             OutlinedTextField(
                                 value = state.linkInput,
                                 onValueChange = onLinkInputChange,
-                                label = { Text("Google Drive folder URL or ID") },
-                                placeholder = { Text("https://drive.google.com/drive/folders/...") },
+                                label = { Text("Google Drive folder URL or ID", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                placeholder = { Text("https://drive.google.com/drive/folders/...", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                 singleLine = true,
                                 trailingIcon = {
                                     IconButton(
@@ -252,10 +260,11 @@ fun DriveFolderPickerDialog(
                                         color = MaterialTheme.colorScheme.onPrimary
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Verifying Folder...")
+                                    Text("Verifying Folder...", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 } else {
-                                    Text("Add Shared Folder")
+                                    Text("Add Shared Folder", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
+                            }
                             }
                         } else {
                             // Breadcrumb trail for My Drive or Shared with me
@@ -320,7 +329,8 @@ fun DriveFolderPickerDialog(
                                 LazyColumn(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .heightIn(min = 160.dp, max = 290.dp)
+                                        .weight(1f, fill = false)
+                                        .heightIn(min = 120.dp, max = 290.dp)
                                 ) {
                                     items(state.folders, key = { it.id }) { folder ->
                                         Row(
@@ -383,7 +393,11 @@ fun DriveFolderPickerDialog(
                                     onClick = onSelectCurrentFolder,
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Text("Add \"${state.breadcrumbs.last().name}\" as Library")
+                                    Text(
+                                        text = "Add \"${state.breadcrumbs.last().name}\" as Library",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             } else {
                                 OutlinedButton(
@@ -391,7 +405,11 @@ fun DriveFolderPickerDialog(
                                     enabled = false,
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Text("Open a shared folder above to select it")
+                                    Text(
+                                        text = "Open a shared folder above to select it",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
                         }

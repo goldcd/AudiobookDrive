@@ -5,11 +5,24 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import com.goldcd.audiobookdrive.model.ThemePreference
+import kotlin.math.min
 
 val AmberGoldLight = Color(0xFFD97706)
 val AmberGoldDark = Color(0xFFF59E0B)
+
+/**
+ * True when logical viewport width is narrow (< 360dp), either because the device is a compact /
+ * lower-resolution handset or the user enabled Android Display Size zoom.
+ */
+val LocalIsCompactScreen = staticCompositionLocalOf { false }
 
 private val LightColors = lightColorScheme(
     primary = Color(0xFF1E3A5F),
@@ -66,9 +79,42 @@ fun AudiobookDriveTheme(
         ThemePreference.DARK -> true
     }
 
-    MaterialTheme(
-        colorScheme = if (darkTheme) DarkColors else LightColors,
-        typography = Typography,
-        content = content
-    )
+    val configuration = LocalConfiguration.current
+    val baseDensity = LocalDensity.current
+    val smallestEdgeDp = min(configuration.screenWidthDp, configuration.screenHeightDp)
+    val isCompactScreen = smallestEdgeDp < 365
+
+    // Scale typography down proportionally on compact / zoomed displays (< 365dp)
+    val typographyScale = if (isCompactScreen) {
+        (smallestEdgeDp / 380f).coerceIn(0.84f, 0.94f)
+    } else {
+        1.0f
+    }
+
+    // Dampen compounded fontScale when Display Size zoom is already active, while still
+    // keeping text modestly larger for users who requested enlarged fonts.
+    val rawFontScale = baseDensity.fontScale
+    val effectiveFontScale = when {
+        rawFontScale <= 1.0f -> rawFontScale
+        isCompactScreen -> (1.0f + (rawFontScale - 1.0f) * 0.30f).coerceAtMost(1.10f)
+        else -> (1.0f + (rawFontScale - 1.0f) * 0.65f).coerceAtMost(1.28f)
+    }
+
+    val adaptedTypography = remember(typographyScale) {
+        buildAppTypography(typographyScale)
+    }
+    val adaptedDensity = remember(baseDensity.density, effectiveFontScale) {
+        Density(density = baseDensity.density, fontScale = effectiveFontScale)
+    }
+
+    CompositionLocalProvider(
+        LocalDensity provides adaptedDensity,
+        LocalIsCompactScreen provides isCompactScreen
+    ) {
+        MaterialTheme(
+            colorScheme = if (darkTheme) DarkColors else LightColors,
+            typography = adaptedTypography,
+            content = content
+        )
+    }
 }

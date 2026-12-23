@@ -30,25 +30,27 @@ object Formatters {
         val totalMin = (ms / 60_000L).coerceAtLeast(1L)
         val h = totalMin / 60L
         val m = totalMin % 60L
-        return if (h > 0) "${h}h ${m}m" else "${m}m"
+        return if (h > 0) "${h}h\u00A0${m}m" else "${m}m"
     }
 
     fun formatBytes(bytes: Long): String {
-        if (bytes <= 0L) return "0 MB"
+        if (bytes <= 0L) return "0\u00A0MB"
         val kb = 1024.0
         val mb = kb * 1024.0
         val gb = mb * 1024.0
         return when {
-            bytes >= gb -> String.format(Locale.US, "%.2f GB", bytes / gb)
-            bytes >= mb -> String.format(Locale.US, "%.1f MB", bytes / mb)
-            else -> String.format(Locale.US, "%.0f KB", bytes / kb)
+            bytes >= gb -> String.format(Locale.US, "%.2f\u00A0GB", bytes / gb)
+            bytes >= mb -> String.format(Locale.US, "%.1f\u00A0MB", bytes / mb)
+            else -> String.format(Locale.US, "%.0f\u00A0KB", bytes / kb)
         }
     }
 
     fun formatShortDate(epochMs: Long): String {
         if (epochMs <= 0L) return ""
         return runCatching {
-            SimpleDateFormat("d MMM yyyy", Locale.getDefault()).format(Date(epochMs))
+            SimpleDateFormat("d MMM yyyy", Locale.getDefault())
+                .format(Date(epochMs))
+                .replace(' ', '\u00A0')
         }.getOrDefault("")
     }
 }

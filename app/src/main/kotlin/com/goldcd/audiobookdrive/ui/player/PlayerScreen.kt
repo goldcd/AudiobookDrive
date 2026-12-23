@@ -3,6 +3,7 @@ package com.goldcd.audiobookdrive.ui.player
 import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -87,6 +88,7 @@ import com.goldcd.audiobookdrive.model.SyncStatus
 import com.goldcd.audiobookdrive.playback.PlaybackUiState
 import com.goldcd.audiobookdrive.ui.components.BookCoverArtwork
 import com.goldcd.audiobookdrive.ui.components.ElasticScrubber
+import com.goldcd.audiobookdrive.ui.theme.LocalIsCompactScreen
 import com.goldcd.audiobookdrive.ui.util.Formatters
 import java.io.File
 import java.util.Locale
@@ -126,6 +128,7 @@ fun PlayerScreen(
     var showSynopsisDialog by remember { mutableStateOf(false) }
 
     val activeBook = playbackState.activeBook
+    val isCompactScreen = LocalIsCompactScreen.current
 
     Scaffold(
         topBar = {
@@ -308,7 +311,8 @@ fun PlayerScreen(
                     Column(
                         modifier = Modifier
                             .weight(0.60f)
-                            .fillMaxHeight(),
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState()),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.SpaceEvenly
                     ) {
@@ -363,7 +367,10 @@ fun PlayerScreen(
                         .fillMaxSize()
                         .padding(innerPadding)
                         .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 24.dp, vertical = 8.dp),
+                        .padding(
+                            horizontal = if (isCompactScreen) 14.dp else 24.dp,
+                            vertical = if (isCompactScreen) 6.dp else 8.dp
+                        ),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.SpaceBetween
                 ) {
@@ -374,7 +381,7 @@ fun PlayerScreen(
                         sleepEndOfChapter = playbackState.sleepEndOfChapter,
                         onClickSynopsis = { showSynopsisDialog = true },
                         modifier = Modifier
-                            .fillMaxWidth(0.74f)
+                            .fillMaxWidth(if (isCompactScreen) 0.66f else 0.74f)
                             .aspectRatio(1f)
                     )
 
@@ -540,14 +547,16 @@ fun PlayerScreen(
                 Spacer(modifier = Modifier.height(12.dp))
                 val presets = listOf(0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
                 ) {
                     presets.forEach { preset ->
                         FilterChip(
                             selected = kotlin.math.abs(playbackState.playbackSpeed - preset) < 0.03f,
                             onClick = { onSetPlaybackSpeed(preset) },
-                            label = { Text("${preset}×") }
+                            label = { Text("${preset}×", maxLines = 1, softWrap = false) }
                         )
                     }
                 }
@@ -587,10 +596,10 @@ fun PlayerScreen(
                                 onStartSleepMinutes(mins)
                                 showSleepSheet = false
                             },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("${mins}m")
+                            Text("${mins}m", maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -760,7 +769,8 @@ private fun PlayerTitleAndChapterHeader(
                         style = if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     if (totalChaps > 1) {
                         Icon(
@@ -808,24 +818,34 @@ private fun PlayerScrubberSection(
                 text = Formatters.formatDuration(chapElapsedMs),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontWeight = FontWeight.Medium
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false
             )
 
             Text(
                 text = if (totalChaps > 1) {
-                    "$bookPercent% of book • ${Formatters.formatHumanDurationShort(bookRemainingMs)} left"
+                    "$bookPercent% • ${Formatters.formatHumanDurationShort(bookRemainingMs)} left"
                 } else {
-                    "Pull finger away for fine elastic scrub"
+                    "Pull finger away for fine scrub"
                 },
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 6.dp)
             )
 
             Text(
                 text = "-${Formatters.formatDuration(chapRemainingMs)}",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontWeight = FontWeight.Medium
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false
             )
         }
     }
@@ -948,8 +968,9 @@ private fun PlayerUtilityChipsRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
             .padding(bottom = if (compact) 0.dp else 8.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
     ) {
         AssistChip(
             onClick = onOpenSpeed,
@@ -962,7 +983,7 @@ private fun PlayerUtilityChipsRow(
                 } else {
                     String.format(Locale.US, "%.2f×", playbackSpeed)
                 }
-                Text(sp)
+                Text(sp, maxLines = 1, softWrap = false)
             }
         )
 
@@ -976,7 +997,7 @@ private fun PlayerUtilityChipsRow(
                 )
             },
             label = {
-                Text("Chapters ($chaptersCount)")
+                Text("Chapters ($chaptersCount)", maxLines = 1, softWrap = false)
             }
         )
 
@@ -997,7 +1018,7 @@ private fun PlayerUtilityChipsRow(
                     sleepTimerRemainingMs != null -> Formatters.formatDuration(sleepTimerRemainingMs)
                     else -> "Sleep"
                 }
-                Text(sleepText)
+                Text(sleepText, maxLines = 1, softWrap = false)
             }
         )
     }
@@ -1013,7 +1034,9 @@ private fun EmptyPlayerWelcomeState(
     modifier: Modifier = Modifier
 ) {
     Box(
-        modifier = modifier.padding(24.dp),
+        modifier = modifier
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp),
         contentAlignment = Alignment.Center
     ) {
         Card(
