@@ -7,6 +7,7 @@ import android.os.Bundle
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackParameters
@@ -83,6 +84,7 @@ class PlaybackService : MediaLibraryService() {
         private const val NODE_ROOT = "audiobookdrive_root"
         private const val NODE_CONTINUE = "audiobookdrive_continue"
         private const val NODE_DOWNLOADED = "audiobookdrive_downloaded"
+        private const val NODE_EMPTY_HINT = "audiobookdrive_empty_hint"
 
         // Android Auto content-style constants
         private const val EXTRA_CONTENT_STYLE_SUPPORTED = "android.media.browse.CONTENT_STYLE_SUPPORTED"
@@ -169,12 +171,19 @@ class PlaybackService : MediaLibraryService() {
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                lastPauseTimestampMs = 0L
-                val bookId = mediaItem?.mediaId ?: return
+                val bookId = mediaItem?.mediaId ?: run {
+                    lastPauseTimestampMs = 0L
+                    return
+                }
                 if (activeSleepEndOfChapter && bookId != sleepEocBookId) {
                     cancelServiceSleepTimer()
                 }
                 val savedState = repository.playerState.value.bookStates[bookId]
+                lastPauseTimestampMs = if (!player.playWhenReady) {
+                    savedState?.lastPlayedEpochMs ?: 0L
+                } else {
+                    0L
+                }
                 val targetSpeed = savedState?.playbackSpeed
                     ?: repository.playerState.value.settings.defaultPlaybackSpeed
                 if (player.playbackParameters.speed != targetSpeed) {
@@ -218,12 +227,117 @@ class PlaybackService : MediaLibraryService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        mediaLibrarySession = MediaLibrarySession.Builder(this, player, LibrarySessionCallback())
+        val sessionPlayer = CarChapterForwardingPlayer(player)
+        mediaLibrarySession = MediaLibrarySession.Builder(this, sessionPlayer, LibrarySessionCallback())
             .setSessionActivity(sessionActivityIntent)
             .setCustomLayout(buildCarCustomButtons())
             .build()
 
         observeRepositoryChangesForAutoAndWidgets()
+    }
+
+    /**
+     * Wraps [ExoPlayer] so car steering-wheel / Bluetooth AVRCP / Android Auto hardware Next &
+     * Previous track buttons step safely between chapters (or skip ±30s on single-chapter books)
+     * instead of resetting a multi-hour M4B file back to 00:00:00.
+     */
+    @OptIn(UnstableApi::class)
+    private inner class CarChapterForwardingPlayer(wrapped: ExoPlayer) : ForwardingPlayer(wrapped) {
+
+        private fun hasPlayableBook(): Boolean =
+            wrappedPlayer.mediaItemCount > 0 || repository.books.value.any { it.isDownloaded }
+
+        override fun getAvailableCommands(): Player.Commands {
+            val base = super.getAvailableCommands()
+            if (!hasPlayableBook()) return base
+            return base.buildUpon()
+                .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+                .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                .add(Player.COMMAND_SEEK_TO_NEXT)
+                .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                .add(Player.COMMAND_SEEK_BACK)
+                .add(Player.COMMAND_SEEK_FORWARD)
+                .build()
+        }
+
+        override fun isCommandAvailable(command: Int): Boolean {
+            return when (command) {
+                Player.COMMAND_SEEK_TO_PREVIOUS,
+                Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+                Player.COMMAND_SEEK_TO_NEXT,
+                Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                Player.COMMAND_SEEK_BACK,
+                Player.COMMAND_SEEK_FORWARD -> hasPlayableBook() || super.isCommandAvailable(command)
+                else -> super.isCommandAvailable(command)
+            }
+        }
+
+        override fun getSeekBackIncrement(): Long =
+            repository.playerState.value.settings.skipBackSec * 1_000L
+
+        override fun getSeekForwardIncrement(): Long =
+            repository.playerState.value.settings.skipForwardSec * 1_000L
+
+        override fun seekBack() {
+            val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = false) ?: return
+            seekWithinLoadedBook(wrappedPlayer.currentPosition - seekBackIncrement, book)
+        }
+
+        override fun seekForward() {
+            val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = false) ?: return
+            seekWithinLoadedBook(wrappedPlayer.currentPosition + seekForwardIncrement, book)
+        }
+
+        override fun seekToPrevious() {
+            stepToPreviousChapterOrSkipBack()
+        }
+
+        override fun seekToPreviousMediaItem() {
+            stepToPreviousChapterOrSkipBack()
+        }
+
+        override fun seekToNext() {
+            stepToNextChapterOrSkipForward()
+        }
+
+        override fun seekToNextMediaItem() {
+            stepToNextChapterOrSkipForward()
+        }
+    }
+
+    private fun stepToPreviousChapterOrSkipBack() {
+        val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = false) ?: return
+        val settings = repository.playerState.value.settings
+        val chapters = book.chapters
+        val pos = player.currentPosition.coerceAtLeast(0L)
+        if (chapters.size <= 1) {
+            // Single-chapter M4B: step back by user skip interval instead of wiping hours back to 0:00!
+            seekWithinLoadedBook(pos - settings.skipBackSec * 1_000L, book)
+        } else {
+            val cur = book.chapterAt(pos) ?: chapters.first()
+            val target = if (pos - cur.startMs > 4_000L || cur.index <= 0) {
+                cur.startMs
+            } else {
+                chapters.getOrElse(cur.index - 1) { chapters.first() }.startMs
+            }
+            seekWithinLoadedBook(target, book)
+        }
+    }
+
+    private fun stepToNextChapterOrSkipForward() {
+        val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = false) ?: return
+        val settings = repository.playerState.value.settings
+        val chapters = book.chapters
+        val pos = player.currentPosition.coerceAtLeast(0L)
+        if (chapters.size <= 1) {
+            seekWithinLoadedBook(pos + settings.skipForwardSec * 1_000L, book)
+        } else {
+            val cur = book.chapterAt(pos) ?: chapters.first()
+            val next = chapters.getOrNull(cur.index + 1)
+            if (next != null) {
+                seekWithinLoadedBook(next.startMs, book)
+            }
+        }
     }
 
     @OptIn(UnstableApi::class)
@@ -241,14 +355,24 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun observeRepositoryChangesForAutoAndWidgets() {
-        // Notify Android Auto whenever the set of downloaded books changes (including after cold-start load!)
+        // Pre-load last active downloaded book (strictly paused) so Android Auto's dashboard card
+        // shows cover art & title immediately on cold start, and notify Auto as local books change.
         serviceScope.launch {
             repository.awaitInitialLoad()
+            if (player.mediaItemCount == 0) {
+                player.playWhenReady = false
+                val preloaded = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = false)
+                if (preloaded != null) {
+                    lastPauseTimestampMs =
+                        repository.playerState.value.bookStates[preloaded.id]?.lastPlayedEpochMs ?: 0L
+                    publishLiveSnapshotAndRefreshWidgets(forceWidgetEvenIfScreenOff = false)
+                }
+            }
             repository.books
                 .map { list -> list.filter { it.isDownloaded }.map { it.id to it.coverCacheFileName } }
                 .distinctUntilChanged()
                 .collectLatest { downloadedPairs ->
-                    val count = downloadedPairs.size
+                    val count = downloadedPairs.size.coerceAtLeast(1)
                     mediaLibrarySession?.notifyChildrenChanged(NODE_ROOT, 2, null)
                     mediaLibrarySession?.notifyChildrenChanged(NODE_CONTINUE, count, null)
                     mediaLibrarySession?.notifyChildrenChanged(NODE_DOWNLOADED, count, null)
@@ -570,12 +694,18 @@ class PlaybackService : MediaLibraryService() {
             .build()
     }
 
-    private fun buildFolderItem(id: String, title: String, mediaType: Int): MediaItem {
+    private fun buildFolderItem(
+        id: String,
+        title: String,
+        mediaType: Int,
+        subtitle: String? = null
+    ): MediaItem {
         return MediaItem.Builder()
             .setMediaId(id)
             .setMediaMetadata(
                 MediaMetadata.Builder()
                     .setTitle(title)
+                    .setSubtitle(subtitle)
                     .setIsBrowsable(true)
                     .setIsPlayable(false)
                     .setMediaType(mediaType)
@@ -652,35 +782,18 @@ class PlaybackService : MediaLibraryService() {
                 }
 
                 CMD_PREV_CHAPTER -> {
-                    val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = false)
-                        ?: return@future SessionResult(SessionError.ERROR_BAD_VALUE)
-                    val chapters = book.chapters
-                    if (chapters.isEmpty()) {
-                        seekWithinLoadedBook(0L, book)
-                    } else {
-                        val pos = player.currentPosition
-                        val cur = book.chapterAt(pos) ?: chapters.first()
-                        val target = if (pos - cur.startMs > 4_000L || cur.index <= 0) {
-                            cur.startMs
-                        } else {
-                            chapters.getOrElse(cur.index - 1) { chapters.first() }.startMs
-                        }
-                        seekWithinLoadedBook(target, book)
+                    if (pickDefaultResumptionBook() == null && player.mediaItemCount == 0) {
+                        return@future SessionResult(SessionError.ERROR_BAD_VALUE)
                     }
+                    stepToPreviousChapterOrSkipBack()
                     SessionResult(SessionResult.RESULT_SUCCESS)
                 }
 
                 CMD_NEXT_CHAPTER -> {
-                    val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = false)
-                        ?: return@future SessionResult(SessionError.ERROR_BAD_VALUE)
-                    val chapters = book.chapters
-                    if (chapters.isNotEmpty()) {
-                        val cur = book.chapterAt(player.currentPosition) ?: chapters.first()
-                        val next = chapters.getOrNull(cur.index + 1)
-                        if (next != null) {
-                            seekWithinLoadedBook(next.startMs, book)
-                        }
+                    if (pickDefaultResumptionBook() == null && player.mediaItemCount == 0) {
+                        return@future SessionResult(SessionError.ERROR_BAD_VALUE)
                     }
+                    stepToNextChapterOrSkipForward()
                     SessionResult(SessionResult.RESULT_SUCCESS)
                 }
 
@@ -749,21 +862,39 @@ class PlaybackService : MediaLibraryService() {
             val downloaded = repository.books.value.filter { it.isDownloaded && it.localFilePath != null }
             val bookStates = repository.playerState.value.bookStates
 
+            val emptyHintList = listOf(
+                buildFolderItem(
+                    id = NODE_EMPTY_HINT,
+                    title = "No local books downloaded",
+                    mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_AUDIO_BOOKS,
+                    subtitle = "Toggle a book to Local on your phone first"
+                )
+            )
+
             val items: List<MediaItem> = when (parentId) {
                 NODE_ROOT -> listOf(
                     buildFolderItem(NODE_CONTINUE, "Continue Listening", MediaMetadata.MEDIA_TYPE_FOLDER_AUDIO_BOOKS),
                     buildFolderItem(NODE_DOWNLOADED, "Downloaded Books", MediaMetadata.MEDIA_TYPE_FOLDER_AUDIO_BOOKS)
                 )
                 NODE_CONTINUE -> {
-                    downloaded
-                        .sortedByDescending { bookStates[it.id]?.lastPlayedEpochMs ?: it.dateAddedEpochMs }
-                        .map { buildPlayableMediaItem(it) }
+                    if (downloaded.isEmpty()) {
+                        emptyHintList
+                    } else {
+                        downloaded
+                            .sortedByDescending { bookStates[it.id]?.lastPlayedEpochMs ?: it.dateAddedEpochMs }
+                            .map { buildPlayableMediaItem(it) }
+                    }
                 }
                 NODE_DOWNLOADED -> {
-                    downloaded
-                        .sortedBy { it.title.lowercase() }
-                        .map { buildPlayableMediaItem(it) }
+                    if (downloaded.isEmpty()) {
+                        emptyHintList
+                    } else {
+                        downloaded
+                            .sortedBy { it.title.lowercase() }
+                            .map { buildPlayableMediaItem(it) }
+                    }
                 }
+                NODE_EMPTY_HINT -> emptyList()
                 else -> emptyList()
             }
             LibraryResult.ofItemList(ImmutableList.copyOf(items), params)
