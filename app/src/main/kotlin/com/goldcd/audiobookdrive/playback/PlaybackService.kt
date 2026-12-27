@@ -27,6 +27,7 @@ import com.goldcd.audiobookdrive.MainActivity
 import com.goldcd.audiobookdrive.data.LibraryRepository
 import com.goldcd.audiobookdrive.data.RemotePositionSyncPolicy
 import com.goldcd.audiobookdrive.model.AudiobookEntry
+import com.goldcd.audiobookdrive.multiformat.BookTimelineMapper
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -280,12 +281,14 @@ class PlaybackService : MediaLibraryService() {
 
         override fun seekBack() {
             val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = false) ?: return
-            seekWithinLoadedBook(wrappedPlayer.currentPosition - seekBackIncrement, book)
+            val curPos = BookTimelineMapper.currentAbsoluteBookPositionMs(wrappedPlayer, book)
+            seekWithinLoadedBook(curPos - seekBackIncrement, book)
         }
 
         override fun seekForward() {
             val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = false) ?: return
-            seekWithinLoadedBook(wrappedPlayer.currentPosition + seekForwardIncrement, book)
+            val curPos = BookTimelineMapper.currentAbsoluteBookPositionMs(wrappedPlayer, book)
+            seekWithinLoadedBook(curPos + seekForwardIncrement, book)
         }
 
         override fun seekToPrevious() {
@@ -309,9 +312,9 @@ class PlaybackService : MediaLibraryService() {
         val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = false) ?: return
         val settings = repository.playerState.value.settings
         val chapters = book.chapters
-        val pos = player.currentPosition.coerceAtLeast(0L)
+        val pos = BookTimelineMapper.currentAbsoluteBookPositionMs(player, book)
         if (chapters.size <= 1) {
-            // Single-chapter M4B: step back by user skip interval instead of wiping hours back to 0:00!
+            // Single-chapter book: step back by user skip interval instead of wiping hours back to 0:00!
             seekWithinLoadedBook(pos - settings.skipBackSec * 1_000L, book)
         } else {
             val cur = book.chapterAt(pos) ?: chapters.first()
@@ -328,7 +331,7 @@ class PlaybackService : MediaLibraryService() {
         val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = false) ?: return
         val settings = repository.playerState.value.settings
         val chapters = book.chapters
-        val pos = player.currentPosition.coerceAtLeast(0L)
+        val pos = BookTimelineMapper.currentAbsoluteBookPositionMs(player, book)
         if (chapters.size <= 1) {
             seekWithinLoadedBook(pos + settings.skipForwardSec * 1_000L, book)
         } else {
@@ -393,7 +396,8 @@ class PlaybackService : MediaLibraryService() {
     private fun publishLiveSnapshotAndRefreshWidgets(forceWidgetEvenIfScreenOff: Boolean = false) {
         val currentId = player.currentMediaItem?.mediaId
         val book = currentId?.let { id -> repository.books.value.firstOrNull { it.id == id } }
-        val dur = player.duration.takeIf { it > 0 } ?: book?.durationMs ?: 0L
+        val dur = BookTimelineMapper.totalBookDurationMs(player, book)
+        val absPos = BookTimelineMapper.currentAbsoluteBookPositionMs(player, book)
         val effectivelyPlaying = player.isPlaying ||
             (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
         PlaybackLiveRegistry.update(
@@ -401,7 +405,7 @@ class PlaybackService : MediaLibraryService() {
                 isServiceActive = currentId != null,
                 activeBookId = currentId,
                 isPlaying = effectivelyPlaying,
-                positionMs = player.currentPosition.coerceAtLeast(0L),
+                positionMs = absPos,
                 durationMs = dur,
                 sleepEndEpochMs = activeSleepEndEpochMs,
                 sleepEndOfChapter = activeSleepEndOfChapter
@@ -447,7 +451,8 @@ class PlaybackService : MediaLibraryService() {
         cancelServiceSleepTimer(publish = false)
         val currentId = player.currentMediaItem?.mediaId ?: return
         val book = repository.books.value.firstOrNull { it.id == currentId } ?: return
-        val curChap = book.chapterAt(player.currentPosition) ?: return
+        val absPos = BookTimelineMapper.currentAbsoluteBookPositionMs(player, book)
+        val curChap = book.chapterAt(absPos) ?: return
 
         activeSleepEndEpochMs = null
         activeSleepEndOfChapter = true
@@ -473,7 +478,7 @@ class PlaybackService : MediaLibraryService() {
                         cancelServiceSleepTimer()
                         return@launch
                     }
-                val pos = player.currentPosition.coerceAtLeast(0L)
+                val pos = BookTimelineMapper.currentAbsoluteBookPositionMs(player, book)
                 val chap = book.chapterAt(pos)
                 if (chap == null ||
                     chap.index > sleepEocStartChapterIndex ||
@@ -540,8 +545,15 @@ class PlaybackService : MediaLibraryService() {
         val pausedFor = now - refPause
         lastPauseTimestampMs = 0L
         val rewindMs = computeSmartRewindMs(pausedFor)
-        if (rewindMs > 0L && player.currentPosition > 2_000L) {
-            player.seekTo((player.currentPosition - rewindMs).coerceAtLeast(0L))
+        val currentId = player.currentMediaItem?.mediaId
+        val book = currentId?.let { id -> repository.books.value.firstOrNull { it.id == id } }
+        val curPos = BookTimelineMapper.currentAbsoluteBookPositionMs(player, book)
+        if (rewindMs > 0L && curPos > 2_000L) {
+            if (book != null) {
+                BookTimelineMapper.seekPlayerToBookPosition(player, book, (curPos - rewindMs).coerceAtLeast(0L))
+            } else {
+                player.seekTo((curPos - rewindMs).coerceAtLeast(0L))
+            }
         }
     }
 
@@ -571,8 +583,8 @@ class PlaybackService : MediaLibraryService() {
     private fun saveCurrentPosition(syncPolicy: RemotePositionSyncPolicy) {
         val currentId = player.currentMediaItem?.mediaId ?: return
         val book = repository.books.value.firstOrNull { it.id == currentId } ?: return
-        val pos = player.currentPosition.coerceAtLeast(0L)
-        val dur = player.duration.takeIf { it > 0 } ?: book.durationMs
+        val pos = BookTimelineMapper.currentAbsoluteBookPositionMs(player, book)
+        val dur = BookTimelineMapper.totalBookDurationMs(player, book)
         val speed = player.playbackParameters.speed
         serviceScope.launch {
             repository.updateBookPosition(
@@ -650,48 +662,40 @@ class PlaybackService : MediaLibraryService() {
         val savedSpeed = repository.playerState.value.bookStates[candidate.id]?.playbackSpeed
             ?: repository.playerState.value.settings.defaultPlaybackSpeed
 
-        player.setMediaItem(buildPlayableMediaItem(candidate), startPos)
+        val items = buildPlayableMediaItemsForBook(candidate)
+        if (items.isEmpty()) return null
+        val target = BookTimelineMapper.resolvePlayerSeekTarget(candidate, startPos)
+
+        player.setMediaItems(items, target.mediaItemIndex, target.trackPositionMs)
         player.playbackParameters = PlaybackParameters(savedSpeed)
         player.prepare()
         return candidate
     }
 
     private fun seekWithinLoadedBook(targetPosMs: Long, book: AudiobookEntry) {
-        val totalDur = player.duration.takeIf { it > 0 } ?: book.durationMs
+        val totalDur = BookTimelineMapper.totalBookDurationMs(player, book)
         val clamped = if (totalDur > 0) targetPosMs.coerceIn(0L, totalDur) else targetPosMs.coerceAtLeast(0L)
-        player.seekTo(clamped)
+        BookTimelineMapper.seekPlayerToBookPosition(player, book, clamped)
         saveCurrentPosition(RemotePositionSyncPolicy.IMMEDIATE)
         publishLiveSnapshotAndRefreshWidgets(forceWidgetEvenIfScreenOff = true)
     }
 
-    private fun buildPlayableMediaItem(book: AudiobookEntry): MediaItem {
-        val localFile = book.localFilePath?.let(::File)
-        val uri = if (localFile != null && localFile.exists()) {
-            Uri.fromFile(localFile)
-        } else {
-            Uri.EMPTY
-        }
-        // Use cross-process content:// URI so Android Auto & Lock Screen can read cover art!
+    private fun buildPlayableMediaItemsForBook(book: AudiobookEntry): List<MediaItem> {
         val coverUri = CoverArtContentProvider.uriForFile(this, repository.getCoverFile(book))
         val currentChap = book.chapterAt(
             repository.playerState.value.bookStates[book.id]?.positionMs ?: 0L
         )
-        val metadata = MediaMetadata.Builder()
-            .setTitle(book.title)
-            .setArtist(book.author)
-            .setAlbumTitle(book.title)
-            .setSubtitle(currentChap?.title ?: book.author)
-            .setArtworkUri(coverUri)
-            .setIsBrowsable(false)
-            .setIsPlayable(true)
-            .setMediaType(MediaMetadata.MEDIA_TYPE_AUDIO_BOOK)
-            .build()
+        return BookTimelineMapper.buildPlayableMediaItems(
+            book = book,
+            coverUri = coverUri,
+            subtitle = currentChap?.title ?: book.author
+        )
+    }
 
-        return MediaItem.Builder()
-            .setMediaId(book.id)
-            .setUri(uri)
-            .setMediaMetadata(metadata)
-            .build()
+    private fun buildPlayableMediaItem(book: AudiobookEntry): MediaItem {
+        return buildPlayableMediaItemsForBook(book).firstOrNull() ?: run {
+            MediaItem.Builder().setMediaId(book.id).build()
+        }
     }
 
     private fun buildFolderItem(
@@ -757,7 +761,7 @@ class PlaybackService : MediaLibraryService() {
                         val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = true)
                             ?: return@future SessionResult(SessionError.ERROR_BAD_VALUE)
                         if (player.playbackState == Player.STATE_ENDED) {
-                            player.seekTo(0L)
+                            player.seekTo(0, 0L)
                         }
                         player.volume = 1.0f
                         player.play()
@@ -770,14 +774,16 @@ class PlaybackService : MediaLibraryService() {
                 CMD_SKIP_BACK -> {
                     val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = false)
                         ?: return@future SessionResult(SessionError.ERROR_BAD_VALUE)
-                    seekWithinLoadedBook(player.currentPosition - settings.skipBackSec * 1_000L, book)
+                    val curPos = BookTimelineMapper.currentAbsoluteBookPositionMs(player, book)
+                    seekWithinLoadedBook(curPos - settings.skipBackSec * 1_000L, book)
                     SessionResult(SessionResult.RESULT_SUCCESS)
                 }
 
                 CMD_SKIP_FORWARD -> {
                     val book = ensureActiveBookLoadedInPlayer(applyColdSmartRewind = false)
                         ?: return@future SessionResult(SessionError.ERROR_BAD_VALUE)
-                    seekWithinLoadedBook(player.currentPosition + settings.skipForwardSec * 1_000L, book)
+                    val curPos = BookTimelineMapper.currentAbsoluteBookPositionMs(player, book)
+                    seekWithinLoadedBook(curPos + settings.skipForwardSec * 1_000L, book)
                     SessionResult(SessionResult.RESULT_SUCCESS)
                 }
 
@@ -826,10 +832,12 @@ class PlaybackService : MediaLibraryService() {
             val candidate = pickDefaultResumptionBook()
                 ?: throw IllegalStateException("No downloaded audiobooks available for playback resumption.")
             val startPos = computeStartPositionForBook(candidate, applyColdSmartRewind = true)
+            val items = buildPlayableMediaItemsForBook(candidate)
+            val target = BookTimelineMapper.resolvePlayerSeekTarget(candidate, startPos)
             MediaSession.MediaItemsWithStartPosition(
-                listOf(buildPlayableMediaItem(candidate)),
-                0,
-                startPos
+                items,
+                target.mediaItemIndex,
+                target.trackPositionMs
             )
         }
 
@@ -970,46 +978,58 @@ class PlaybackService : MediaLibraryService() {
             startPositionMs: Long
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = serviceScope.future {
             repository.awaitInitialLoad()
-            val resolved = mediaItems.mapNotNull { item ->
-                if (item.localConfiguration?.uri != null && item.localConfiguration?.uri != Uri.EMPTY) {
-                    item
-                } else {
-                    resolveMediaItemByIdOrSearchQuery(item)
-                }
-            }.ifEmpty {
-                // Voice assistant "Play audiobooks" with empty query -> resume last active book
-                pickDefaultResumptionBook()?.let { listOf(buildPlayableMediaItem(it)) }.orEmpty()
+
+            // When phone UI passes an already-expanded multi-track playlist (URIs already resolved),
+            // forward startIndex & startPositionMs directly without re-expanding each track!
+            val allHaveDirectUris = mediaItems.isNotEmpty() && mediaItems.all {
+                it.localConfiguration?.uri != null && it.localConfiguration?.uri != Uri.EMPTY
+            }
+            if (allHaveDirectUris) {
+                return@future MediaSession.MediaItemsWithStartPosition(
+                    mediaItems,
+                    startIndex.coerceIn(0, (mediaItems.size - 1).coerceAtLeast(0)),
+                    startPositionMs.takeIf { it != C.TIME_UNSET && it >= 0L } ?: 0L
+                )
             }
 
-            val firstBook = resolved.firstOrNull()?.mediaId?.let { id ->
-                repository.books.value.firstOrNull { it.id == id }
+            // Android Auto / Voice search passes 1 catalog MediaItem ID or searchQuery -> expand full book tracks!
+            val targetBook = mediaItems.firstNotNullOfOrNull { resolveBookByIdOrSearchQuery(it) }
+                ?: pickDefaultResumptionBook()
+
+            if (targetBook == null) {
+                return@future MediaSession.MediaItemsWithStartPosition(emptyList(), 0, 0L)
             }
-            val effectiveStartPos = if (startPositionMs != C.TIME_UNSET && startPositionMs > 0L) {
+
+            val items = buildPlayableMediaItemsForBook(targetBook)
+            val bookStartMs = if (startPositionMs != C.TIME_UNSET && startPositionMs > 0L) {
                 startPositionMs
-            } else if (firstBook != null) {
-                computeStartPositionForBook(firstBook, applyColdSmartRewind = true)
             } else {
-                0L
+                computeStartPositionForBook(targetBook, applyColdSmartRewind = true)
             }
+            val seekTarget = BookTimelineMapper.resolvePlayerSeekTarget(targetBook, bookStartMs)
 
             MediaSession.MediaItemsWithStartPosition(
-                resolved,
-                startIndex.coerceAtLeast(0),
-                effectiveStartPos
+                items,
+                seekTarget.mediaItemIndex,
+                seekTarget.trackPositionMs
             )
         }
 
-        private fun resolveMediaItemByIdOrSearchQuery(item: MediaItem): MediaItem? {
+        private fun resolveBookByIdOrSearchQuery(item: MediaItem): AudiobookEntry? {
             if (item.mediaId.isNotBlank()) {
                 repository.books.value.firstOrNull { it.id == item.mediaId && it.isDownloaded }
-                    ?.let { return buildPlayableMediaItem(it) }
+                    ?.let { return it }
             }
             val searchQuery = item.requestMetadata.searchQuery
             if (!searchQuery.isNullOrBlank()) {
                 searchDownloadedBooks(searchQuery).firstOrNull()
-                    ?.let { return buildPlayableMediaItem(it) }
+                    ?.let { return it }
             }
             return null
+        }
+
+        private fun resolveMediaItemByIdOrSearchQuery(item: MediaItem): MediaItem? {
+            return resolveBookByIdOrSearchQuery(item)?.let { buildPlayableMediaItem(it) }
         }
     }
 }

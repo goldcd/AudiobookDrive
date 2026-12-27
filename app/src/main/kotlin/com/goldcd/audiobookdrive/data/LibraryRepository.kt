@@ -11,7 +11,9 @@ import com.goldcd.audiobookdrive.m4b.M4bMetadataParser
 import com.goldcd.audiobookdrive.m4b.ParsedM4bMetadata
 import com.goldcd.audiobookdrive.model.AppSettings
 import com.goldcd.audiobookdrive.model.AudiobookEntry
+import com.goldcd.audiobookdrive.model.BookMetadataOverride
 import com.goldcd.audiobookdrive.model.BookPlaybackState
+import com.goldcd.audiobookdrive.model.ChapterSegmentationMode
 import com.goldcd.audiobookdrive.model.DriveFolderItem
 import com.goldcd.audiobookdrive.model.LibraryColorPalette
 import com.goldcd.audiobookdrive.model.LibraryMount
@@ -20,6 +22,9 @@ import com.goldcd.audiobookdrive.model.LibrarySourceMode
 import com.goldcd.audiobookdrive.model.SyncStatus
 import com.goldcd.audiobookdrive.model.SyncedCatalog
 import com.goldcd.audiobookdrive.model.SyncedPlayerState
+import com.goldcd.audiobookdrive.multiformat.BookFolderClusterer
+import com.goldcd.audiobookdrive.multiformat.ClusteredMultiFormatBook
+import com.goldcd.audiobookdrive.multiformat.MultiFormatBookFacade
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -77,6 +82,16 @@ class LibraryRepository(
                     mergedBooks[id] = rState
                 }
             }
+            val mergedOverrides = HashMap<String, BookMetadataOverride>()
+            for ((id, ov) in localNorm.bookOverrides) {
+                mergedOverrides[id] = ov
+            }
+            for ((id, rOv) in remoteNorm.bookOverrides) {
+                val lOv = mergedOverrides[id]
+                if (lOv == null || rOv.updatedAtEpochMs > lOv.updatedAtEpochMs) {
+                    mergedOverrides[id] = rOv
+                }
+            }
             val newerSettings = when {
                 remoteNorm.settings.settingsUpdatedEpochMs > localNorm.settings.settingsUpdatedEpochMs -> {
                     remoteNorm.settings.copy(
@@ -99,7 +114,8 @@ class LibraryRepository(
                     System.currentTimeMillis()
                 ),
                 settings = newerSettings,
-                bookStates = mergedBooks
+                bookStates = mergedBooks,
+                bookOverrides = mergedOverrides
             )
         }
     }
@@ -305,9 +321,20 @@ class LibraryRepository(
         return _playerState.value.settings.libraries.none { it.id == libId }
     }
 
+    private fun projectEntry(entry: AudiobookEntry): AudiobookEntry {
+        val state = _playerState.value
+        return MultiFormatBookFacade.applyOverridesAndChapters(
+            rawEntry = entry,
+            overrides = state.bookOverrides,
+            generatedChapterMinutes = state.settings.generatedChapterMinutes
+        )
+    }
+
+    private fun reprojectAllBooks() {
+        _books.update { list -> list.map { projectEntry(it) } }
+    }
+
     private fun hydrateLocalFiles(entry: AudiobookEntry): AudiobookEntry {
-        val localFile = localAudioFileFor(entry.id)
-        val exists = localFile.exists() && localFile.length() > 0L
         if (!entry.coverBase64Thumb.isNullOrBlank()) {
             val thumbFile = thumbCoverFileFor(entry.id)
             if (!thumbFile.exists()) {
@@ -321,17 +348,32 @@ class LibraryRepository(
             thumbCoverFileFor(entry.id).exists() -> thumbCoverFileFor(entry.id).name
             else -> entry.coverCacheFileName
         }
-        return entry.copy(
-            remoteFileId = entry.effectiveRemoteFileId ?: entry.id,
-            coverCacheFileName = activeCoverName,
-            isDownloaded = exists,
-            localFilePath = if (exists) localFile.absolutePath else null
-        )
+
+        val hydrated = if (entry.isMultiTrack) {
+            MultiFormatBookFacade.hydrateMultiTrackLocalState(
+                audiobooksDir,
+                entry.copy(
+                    remoteFileId = entry.effectiveRemoteFileId ?: entry.id,
+                    coverCacheFileName = activeCoverName
+                )
+            )
+        } else {
+            val localFile = localAudioFileFor(entry.id)
+            val exists = localFile.exists() && localFile.length() > 0L
+            entry.copy(
+                remoteFileId = entry.effectiveRemoteFileId ?: entry.id,
+                coverCacheFileName = activeCoverName,
+                isDownloaded = exists,
+                localFilePath = if (exists) localFile.absolutePath else null
+            )
+        }
+        return projectEntry(hydrated)
     }
 
     private suspend fun upgradeDownloadedBookCovers() {
         val snapshot = _books.value
         for (book in snapshot) {
+            if (book.isMultiTrack) continue
             val localPath = book.localFilePath ?: continue
             val localFile = File(localPath)
             val fullCover = fullCoverFileFor(book.id)
@@ -352,13 +394,16 @@ class LibraryRepository(
     }
 
     fun getLocalStorageUsedBytes(): Long {
-        return audiobooksDir.listFiles()?.filter { it.isFile && it.name.endsWith(".m4b") }
+        val m4bBytes = audiobooksDir.listFiles()?.filter { it.isFile && it.name.endsWith(".m4b") }
             ?.sumOf { it.length() } ?: 0L
+        val multiTrackBytes = MultiFormatBookFacade.measureMultiTrackLocalBytes(audiobooksDir)
+        return m4bBytes + multiTrackBytes
     }
 
     fun exportPlayerStateJsonString(): String = json.encodeToString(_playerState.value)
 
     suspend fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        val prevMinutes = _playerState.value.settings.generatedChapterMinutes
         val now = System.currentTimeMillis()
         _playerState.update { current ->
             val updated = transform(current.settings)
@@ -375,6 +420,57 @@ class LibraryRepository(
                 )
             )
         }
+        if (_playerState.value.settings.generatedChapterMinutes != prevMinutes) {
+            reprojectAllBooks()
+        }
+        persistStateLocally()
+        notifyWidgetsChanged()
+        scheduleRemoteStateBackup(delayMs = 1_500L)
+    }
+
+    suspend fun saveBookMetadataOverride(
+        bookId: String,
+        title: String,
+        author: String,
+        narrator: String,
+        chapterMode: ChapterSegmentationMode
+    ) {
+        val now = System.currentTimeMillis()
+        val override = BookMetadataOverride(
+            bookId = bookId,
+            title = title.trim(),
+            author = author.trim(),
+            narrator = narrator.trim(),
+            chapterMode = chapterMode,
+            isCleared = false,
+            updatedAtEpochMs = now
+        )
+        _playerState.update { current ->
+            current.copy(
+                updatedAtEpochMs = now,
+                bookOverrides = current.bookOverrides + (bookId to override)
+            )
+        }
+        reprojectAllBooks()
+        persistStateLocally()
+        notifyWidgetsChanged()
+        scheduleRemoteStateBackup(delayMs = 1_500L)
+    }
+
+    suspend fun clearBookMetadataOverride(bookId: String) {
+        val now = System.currentTimeMillis()
+        val tombstone = BookMetadataOverride(
+            bookId = bookId,
+            isCleared = true,
+            updatedAtEpochMs = now
+        )
+        _playerState.update { current ->
+            current.copy(
+                updatedAtEpochMs = now,
+                bookOverrides = current.bookOverrides + (bookId to tombstone)
+            )
+        }
+        reprojectAllBooks()
         persistStateLocally()
         notifyWidgetsChanged()
         scheduleRemoteStateBackup(delayMs = 1_500L)
@@ -451,7 +547,8 @@ class LibraryRepository(
                 b.copy(
                     libraryId = library.id,
                     isDownloaded = false,
-                    localFilePath = null
+                    localFilePath = null,
+                    tracks = b.tracks.map { t -> t.copy(localFilePath = null) }
                 )
             }
         )
@@ -551,6 +648,7 @@ class LibraryRepository(
                 }.onSuccess { remoteDecoded ->
                     val merged = mergePlayerStates(_playerState.value, remoteDecoded)
                     _playerState.value = merged
+                    reprojectAllBooks()
                     persistStateLocally()
                     notifyWidgetsChanged()
                 }
@@ -764,6 +862,7 @@ class LibraryRepository(
                                     base.copy(
                                         isDownloaded = live.isDownloaded,
                                         localFilePath = live.localFilePath,
+                                        tracks = if (live.isMultiTrack && live.isDownloaded) live.tracks else base.tracks,
                                         coverCacheFileName = live.coverCacheFileName ?: base.coverCacheFileName
                                     )
                                 } else {
@@ -826,7 +925,7 @@ class LibraryRepository(
                     val scanResult = runCatching {
                         when (mount.provider) {
                             LibraryProvider.GOOGLE_DRIVE ->
-                                driveClient.listM4bFilesRecursive(mount.remoteFolderId)
+                                driveClient.listLibraryNodesRecursive(mount.remoteFolderId)
                         }
                     }
 
@@ -843,12 +942,19 @@ class LibraryRepository(
                     }
 
                     mountErrors[mount.id] = null
-                    val remoteFiles = scanResult.getOrThrow()
+                    val clustered = BookFolderClusterer.cluster(
+                        rootFolderId = mount.remoteFolderId,
+                        nodes = scanResult.getOrThrow()
+                    )
 
-                    val mountEntries = remoteFiles.map { rf ->
+                    val multiFormatClustersById = HashMap<String, ClusteredMultiFormatBook>()
+                    val mountEntries = mutableListOf<AudiobookEntry>()
+
+                    // 2A. Existing standalone .m4b entries (preserved 100%)
+                    for (rf in clustered.standaloneM4bFiles) {
                         val cached = cachedForMount[rf.id] ?: existingById[rf.id]
                         if (cached != null && cached.sizeBytes == rf.sizeBytes && cached.isMetadataLoaded) {
-                            hydrateLocalFiles(
+                            mountEntries += hydrateLocalFiles(
                                 cached.copy(
                                     provider = mount.provider,
                                     remoteFileId = rf.id,
@@ -861,7 +967,7 @@ class LibraryRepository(
                             )
                         } else {
                             val fb = M4bMetadataParser.fallbackFromFileName(rf.name)
-                            hydrateLocalFiles(
+                            mountEntries += hydrateLocalFiles(
                                 AudiobookEntry(
                                     id = rf.id,
                                     provider = mount.provider,
@@ -878,13 +984,27 @@ class LibraryRepository(
                                 )
                             )
                         }
-                    }.toMutableList()
+                    }
+
+                    // 2B. Isolated multi-format (.mp3 / .m4a) single-file & folder-grouped books
+                    for (cluster in clustered.multiFormatBooks) {
+                        multiFormatClustersById[cluster.bookId] = cluster
+                        val cached = cachedForMount[cluster.bookId] ?: existingById[cluster.bookId]
+                        mountEntries += projectEntry(
+                            MultiFormatBookFacade.createInitialOrCachedEntry(
+                                cluster = cluster,
+                                mount = mount,
+                                cached = cached,
+                                audiobooksDir = audiobooksDir
+                            )
+                        )
+                    }
 
                     // Emit discovered files immediately so new/removed books show up right away
                     perMountBuckets[mount.id] = mountEntries.toList()
                     _books.value = buildMergedSnapshot()
 
-                    // Extract M4B metadata via bounded parallel (4x) HTTP Range requests for newly discovered files
+                    // Extract metadata via bounded parallel (4x) HTTP Range requests for newly discovered items
                     val unindexedIndices = mountEntries.indices.filter { !mountEntries[it].isMetadataLoaded }
                     var catalogChanged = unindexedIndices.isNotEmpty() || mountEntries.size != cachedForMount.size
 
@@ -898,35 +1018,60 @@ class LibraryRepository(
                                 async {
                                     probeSemaphore.withPermit {
                                         val item = entryUpdateMutex.withLock { mountEntries[listIndex] }
-                                        val parsed: ParsedM4bMetadata = runCatching {
-                                            val localFile = item.localFilePath?.let(::File)?.takeIf { it.exists() }
-                                            val rangeSource = if (localFile != null) {
-                                                FileByteRangeSource(localFile)
-                                            } else {
-                                                driveClient.createRangeSource(
-                                                    item.effectiveRemoteFileId ?: item.id,
-                                                    item.sizeBytes
-                                                )
-                                            }
-                                            M4bMetadataParser.parse(rangeSource, item.fileName)
-                                        }.getOrElse {
-                                            M4bMetadataParser.fallbackFromFileName(item.fileName)
-                                        }
+                                        val mfCluster = multiFormatClustersById[item.id]
 
-                                        val (coverFile, thumbB64) = cacheCoverArt(item.id, parsed.coverBytes)
-                                        val enriched = hydrateLocalFiles(
-                                            item.copy(
-                                                title = parsed.title ?: item.title,
-                                                author = parsed.author ?: item.author,
-                                                narrator = parsed.narrator.orEmpty(),
-                                                description = parsed.description.orEmpty(),
-                                                durationMs = parsed.durationMs,
-                                                chapters = parsed.chapters,
-                                                coverCacheFileName = coverFile ?: item.coverCacheFileName,
-                                                coverBase64Thumb = thumbB64 ?: item.coverBase64Thumb,
-                                                isMetadataLoaded = true
+                                        val enriched = if (mfCluster != null) {
+                                            projectEntry(
+                                                MultiFormatBookFacade.enrichClusteredBook(
+                                                    cluster = mfCluster,
+                                                    placeholder = item,
+                                                    audiobooksDir = audiobooksDir,
+                                                    driveClient = driveClient,
+                                                    cacheCoverArt = ::cacheCoverArt
+                                                )
                                             )
-                                        )
+                                        } else {
+                                            var hadEmbeddedTitleAndAuthor = false
+                                            val parsed: ParsedM4bMetadata = runCatching {
+                                                val localFile = item.localFilePath?.let(::File)?.takeIf { it.exists() }
+                                                val rangeSource = if (localFile != null) {
+                                                    FileByteRangeSource(localFile)
+                                                } else {
+                                                    driveClient.createRangeSource(
+                                                        item.effectiveRemoteFileId ?: item.id,
+                                                        item.sizeBytes
+                                                    )
+                                                }
+                                                val res = M4bMetadataParser.parse(rangeSource, item.fileName)
+                                                val fb = M4bMetadataParser.fallbackFromFileName(item.fileName)
+                                                hadEmbeddedTitleAndAuthor =
+                                                    !res.title.isNullOrBlank() &&
+                                                        !res.author.isNullOrBlank() &&
+                                                        !res.author.equals("Unknown Author", ignoreCase = true) &&
+                                                        (res.chapters.isNotEmpty() || res.durationMs > 0L || res.title != fb.title)
+                                                res
+                                            }.getOrElse {
+                                                M4bMetadataParser.fallbackFromFileName(item.fileName)
+                                            }
+
+                                            val (coverFile, thumbB64) = cacheCoverArt(item.id, parsed.coverBytes)
+                                            val classifiedM4b = MultiFormatBookFacade.classifyParsedM4bEntry(
+                                                entry = item.copy(
+                                                    title = parsed.title ?: item.title,
+                                                    author = parsed.author ?: item.author,
+                                                    narrator = parsed.narrator.orEmpty(),
+                                                    description = parsed.description.orEmpty(),
+                                                    durationMs = parsed.durationMs,
+                                                    chapters = parsed.chapters,
+                                                    embeddedChapters = parsed.chapters,
+                                                    coverCacheFileName = coverFile ?: item.coverCacheFileName,
+                                                    coverBase64Thumb = thumbB64 ?: item.coverBase64Thumb,
+                                                    isMetadataLoaded = true
+                                                ),
+                                                hadEmbeddedTitleAndAuthor = hadEmbeddedTitleAndAuthor
+                                            )
+                                            hydrateLocalFiles(classifiedM4b)
+                                        }
 
                                         val doneNow = completedCounter.incrementAndGet()
                                         entryUpdateMutex.withLock {
@@ -1013,49 +1158,66 @@ class LibraryRepository(
             val job = scope.launch {
                 try {
                     _downloadProgress.update { it + (book.id to 0.01f) }
-                    val destFile = localAudioFileFor(book.id)
 
-                    val remoteId = book.effectiveRemoteFileId ?: return@launch
-                    when (book.provider) {
-                        LibraryProvider.GOOGLE_DRIVE -> {
-                            driveClient.downloadM4bFile(
-                                fileId = remoteId,
-                                destFile = destFile,
-                                expectedBytes = book.sizeBytes
-                            ) { downloaded, total ->
-                                val frac = if (total > 0) {
-                                    (downloaded.toFloat() / total.toFloat()).coerceIn(0.01f, 0.99f)
-                                } else {
-                                    0.5f
-                                }
+                    val updatedBook: AudiobookEntry = if (book.isMultiTrack) {
+                        projectEntry(
+                            MultiFormatBookFacade.downloadMultiTrackBook(
+                                book = book,
+                                audiobooksDir = audiobooksDir,
+                                driveClient = driveClient
+                            ) { frac ->
                                 _downloadProgress.update { it + (book.id to frac) }
                             }
-                        }
-                    }
-
-                    val needsFullCover = !fullCoverFileFor(book.id).exists()
-                    val updatedBook = if (!book.isMetadataLoaded || book.durationMs <= 0L || needsFullCover) {
-                        val parsed = M4bMetadataParser.parse(FileByteRangeSource(destFile), book.fileName)
-                        val (coverFile, thumbB64) = cacheCoverArt(book.id, parsed.coverBytes)
-                        book.copy(
-                            title = parsed.title ?: book.title,
-                            author = parsed.author ?: book.author,
-                            narrator = parsed.narrator ?: book.narrator,
-                            description = parsed.description ?: book.description,
-                            durationMs = if (parsed.durationMs > 0) parsed.durationMs else book.durationMs,
-                            chapters = parsed.chapters.ifEmpty { book.chapters },
-                            coverCacheFileName = coverFile ?: book.coverCacheFileName,
-                            coverBase64Thumb = thumbB64 ?: book.coverBase64Thumb,
-                            isDownloaded = true,
-                            localFilePath = destFile.absolutePath,
-                            isMetadataLoaded = true
                         )
                     } else {
-                        book.copy(
-                            coverCacheFileName = fullCoverFileFor(book.id).name,
-                            isDownloaded = true,
-                            localFilePath = destFile.absolutePath
-                        )
+                        val destFile = localAudioFileFor(book.id)
+                        val remoteId = book.effectiveRemoteFileId ?: return@launch
+                        when (book.provider) {
+                            LibraryProvider.GOOGLE_DRIVE -> {
+                                driveClient.downloadM4bFile(
+                                    fileId = remoteId,
+                                    destFile = destFile,
+                                    expectedBytes = book.sizeBytes
+                                ) { downloaded, total ->
+                                    val frac = if (total > 0) {
+                                        (downloaded.toFloat() / total.toFloat()).coerceIn(0.01f, 0.99f)
+                                    } else {
+                                        0.5f
+                                    }
+                                    _downloadProgress.update { it + (book.id to frac) }
+                                }
+                            }
+                        }
+
+                        val needsFullCover = !fullCoverFileFor(book.id).exists()
+                        if (!book.isMetadataLoaded || book.durationMs <= 0L || needsFullCover) {
+                            val parsed = M4bMetadataParser.parse(FileByteRangeSource(destFile), book.fileName)
+                            val (coverFile, thumbB64) = cacheCoverArt(book.id, parsed.coverBytes)
+                            projectEntry(
+                                book.copy(
+                                    title = parsed.title ?: book.title,
+                                    author = parsed.author ?: book.author,
+                                    narrator = parsed.narrator ?: book.narrator,
+                                    description = parsed.description ?: book.description,
+                                    durationMs = if (parsed.durationMs > 0) parsed.durationMs else book.durationMs,
+                                    chapters = parsed.chapters.ifEmpty { book.chapters },
+                                    embeddedChapters = parsed.chapters.ifEmpty { book.embeddedChapters },
+                                    coverCacheFileName = coverFile ?: book.coverCacheFileName,
+                                    coverBase64Thumb = thumbB64 ?: book.coverBase64Thumb,
+                                    isDownloaded = true,
+                                    localFilePath = destFile.absolutePath,
+                                    isMetadataLoaded = true
+                                )
+                            )
+                        } else {
+                            projectEntry(
+                                book.copy(
+                                    coverCacheFileName = fullCoverFileFor(book.id).name,
+                                    isDownloaded = true,
+                                    localFilePath = destFile.absolutePath
+                                )
+                            )
+                        }
                     }
 
                     _books.update { list ->
@@ -1090,13 +1252,17 @@ class LibraryRepository(
             activeDownloads.remove(book.id)?.cancel()
             _downloadProgress.update { it - book.id }
             scope.launch {
-                val localFile = localAudioFileFor(book.id)
-                if (localFile.exists()) {
-                    localFile.delete()
-                }
-                val partFile = File(localFile.parentFile, "${localFile.name}.part")
-                if (partFile.exists()) {
-                    partFile.delete()
+                if (book.isMultiTrack) {
+                    MultiFormatBookFacade.deleteMultiTrackLocalFiles(audiobooksDir, book.id)
+                } else {
+                    val localFile = localAudioFileFor(book.id)
+                    if (localFile.exists()) {
+                        localFile.delete()
+                    }
+                    val partFile = File(localFile.parentFile, "${localFile.name}.part")
+                    if (partFile.exists()) {
+                        partFile.delete()
+                    }
                 }
                 val unlinked = isBookUnlinked(book)
                 if (unlinked) {
@@ -1108,7 +1274,15 @@ class LibraryRepository(
                 } else {
                     _books.update { list ->
                         list.map {
-                            if (it.id == book.id) it.copy(isDownloaded = false, localFilePath = null) else it
+                            if (it.id == book.id) {
+                                it.copy(
+                                    isDownloaded = false,
+                                    localFilePath = null,
+                                    tracks = it.tracks.map { t -> t.copy(localFilePath = null) }
+                                )
+                            } else {
+                                it
+                            }
                         }
                     }
                 }
@@ -1122,6 +1296,10 @@ class LibraryRepository(
         _downloadProgress.update { it - bookId }
         val localFile = localAudioFileFor(bookId)
         File(localFile.parentFile, "${localFile.name}.part").takeIf { it.exists() }?.delete()
+        val mfDir = MultiFormatBookFacade.bookDirectoryFor(audiobooksDir, bookId)
+        if (mfDir.exists()) {
+            mfDir.listFiles()?.filter { it.name.endsWith(".part") }?.forEach { it.delete() }
+        }
     }
 
     fun clearSyncError() {

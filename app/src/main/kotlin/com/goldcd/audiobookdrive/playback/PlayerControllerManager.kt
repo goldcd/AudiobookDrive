@@ -14,6 +14,7 @@ import com.goldcd.audiobookdrive.data.LibraryRepository
 import com.goldcd.audiobookdrive.data.RemotePositionSyncPolicy
 import com.goldcd.audiobookdrive.model.AudiobookEntry
 import com.goldcd.audiobookdrive.model.ChapterInfo
+import com.goldcd.audiobookdrive.multiformat.BookTimelineMapper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -145,11 +146,11 @@ class PlayerControllerManager(
             if (remoteBookState.lastPlayedEpochMs <= lastObservedTimestamp) return@collectLatest
             lastObservedTimestamp = remoteBookState.lastPlayedEpochMs
 
-            val currentPos = mc.currentPosition.coerceAtLeast(0L)
+            val currentPos = BookTimelineMapper.currentAbsoluteBookPositionMs(mc, book)
             if (kotlin.math.abs(remoteBookState.positionMs - currentPos) > 2_000L &&
                 mc.currentMediaItem?.mediaId == book.id
             ) {
-                mc.seekTo(remoteBookState.positionMs)
+                BookTimelineMapper.seekPlayerToBookPosition(mc, book, remoteBookState.positionMs)
                 _uiState.update {
                     it.copy(
                         positionMs = remoteBookState.positionMs,
@@ -189,8 +190,8 @@ class PlayerControllerManager(
         val mediaId = mc.currentMediaItem?.mediaId
         val matchedBook = mediaId?.let { id -> repository.books.value.firstOrNull { it.id == id } }
             ?: _uiState.value.activeBook
-        val pos = mc.currentPosition.coerceAtLeast(0L)
-        val dur = mc.duration.takeIf { it > 0 } ?: matchedBook?.durationMs ?: 0L
+        val pos = BookTimelineMapper.currentAbsoluteBookPositionMs(mc, matchedBook)
+        val dur = BookTimelineMapper.totalBookDurationMs(mc, matchedBook)
         val speed = mc.playbackParameters.speed.coerceAtLeast(0.5f)
         val chap = matchedBook?.chapterAt(pos)
         val live = PlaybackLiveRegistry.snapshot.value
@@ -227,7 +228,7 @@ class PlayerControllerManager(
             _uiState.update { it.copy(activeBook = book) }
             if (autoPlay && !existingMc.isPlaying) {
                 if (existingMc.playbackState == Player.STATE_ENDED) {
-                    existingMc.seekTo(0L)
+                    existingMc.seekTo(0, 0L)
                 }
                 existingMc.volume = 1.0f
                 existingMc.play()
@@ -246,19 +247,13 @@ class PlayerControllerManager(
         } ?: 0L
         val speed = savedState?.playbackSpeed ?: repository.playerState.value.settings.defaultPlaybackSpeed
         val coverUri = CoverArtContentProvider.uriForFile(context, repository.getCoverFile(book))
-
-        val item = MediaItem.Builder()
-            .setMediaId(book.id)
-            .setUri(android.net.Uri.fromFile(localFile))
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(book.title)
-                    .setArtist(book.author)
-                    .setAlbumTitle(book.title)
-                    .setArtworkUri(coverUri)
-                    .build()
-            )
-            .build()
+        val items = BookTimelineMapper.buildPlayableMediaItems(
+            book = book,
+            coverUri = coverUri,
+            subtitle = book.chapterAt(startPos)?.title ?: book.author
+        )
+        if (items.isEmpty()) return
+        val seekTarget = BookTimelineMapper.resolvePlayerSeekTarget(book, startPos)
 
         _uiState.update {
             it.copy(
@@ -292,15 +287,15 @@ class PlayerControllerManager(
                 if (prevBook != null) {
                     repository.updateBookPosition(
                         book = prevBook,
-                        positionMs = mc.currentPosition,
-                        durationMs = mc.duration.takeIf { it > 0 } ?: prevBook.durationMs,
+                        positionMs = BookTimelineMapper.currentAbsoluteBookPositionMs(mc, prevBook),
+                        durationMs = BookTimelineMapper.totalBookDurationMs(mc, prevBook),
                         playbackSpeed = mc.playbackParameters.speed,
                         syncPolicy = RemotePositionSyncPolicy.IMMEDIATE
                     )
                 }
             }
 
-            mc.setMediaItem(item, startPos)
+            mc.setMediaItems(items, seekTarget.mediaItemIndex, seekTarget.trackPositionMs)
             mc.playbackParameters = PlaybackParameters(speed)
             mc.prepare()
             if (autoPlay) {
@@ -323,7 +318,7 @@ class PlayerControllerManager(
             mc.pause()
         } else {
             if (mc.playbackState == Player.STATE_ENDED) {
-                mc.seekTo(0L)
+                mc.seekTo(0, 0L)
             }
             mc.volume = 1.0f
             mc.play()
@@ -331,10 +326,15 @@ class PlayerControllerManager(
     }
 
     fun seekTo(positionMs: Long) {
+        val book = _uiState.value.activeBook
         val dur = _uiState.value.durationMs
         val clamped = if (dur > 0) positionMs.coerceIn(0L, dur) else positionMs.coerceAtLeast(0L)
-        controller?.seekTo(clamped)
-        val book = _uiState.value.activeBook
+        val mc = controller
+        if (mc != null && book != null) {
+            BookTimelineMapper.seekPlayerToBookPosition(mc, book, clamped)
+        } else {
+            mc?.seekTo(clamped)
+        }
         _uiState.update {
             it.copy(
                 positionMs = clamped,
@@ -355,18 +355,29 @@ class PlayerControllerManager(
     }
 
     fun skipRelative(deltaMs: Long) {
-        val base = controller?.currentPosition ?: _uiState.value.positionMs
+        val book = _uiState.value.activeBook
+        val mc = controller
+        val base = if (mc != null) {
+            BookTimelineMapper.currentAbsoluteBookPositionMs(mc, book)
+        } else {
+            _uiState.value.positionMs
+        }
         seekTo(base + deltaMs)
     }
 
     fun previousChapter() {
         val book = _uiState.value.activeBook ?: return
         val chapters = book.chapters
-        if (chapters.isEmpty()) {
+        val mc = controller
+        val pos = if (mc != null) {
+            BookTimelineMapper.currentAbsoluteBookPositionMs(mc, book)
+        } else {
+            _uiState.value.positionMs
+        }
+        if (chapters.size <= 1) {
             seekTo(0L)
             return
         }
-        val pos = controller?.currentPosition ?: _uiState.value.positionMs
         val current = book.chapterAt(pos) ?: chapters.first()
         if (pos - current.startMs > 4_000L || current.index <= 0) {
             seekTo(current.startMs)
@@ -380,7 +391,12 @@ class PlayerControllerManager(
         val book = _uiState.value.activeBook ?: return
         val chapters = book.chapters
         if (chapters.isEmpty()) return
-        val pos = controller?.currentPosition ?: _uiState.value.positionMs
+        val mc = controller
+        val pos = if (mc != null) {
+            BookTimelineMapper.currentAbsoluteBookPositionMs(mc, book)
+        } else {
+            _uiState.value.positionMs
+        }
         val current = book.chapterAt(pos) ?: chapters.first()
         val next = chapters.getOrNull(current.index + 1) ?: return
         seekTo(next.startMs)
@@ -392,14 +408,20 @@ class PlayerControllerManager(
 
     fun setPlaybackSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.5f, 3.0f)
-        controller?.playbackParameters = PlaybackParameters(clamped)
+        val mc = controller
+        mc?.playbackParameters = PlaybackParameters(clamped)
         _uiState.update { it.copy(playbackSpeed = clamped) }
         val book = _uiState.value.activeBook
         if (book != null) {
+            val pos = if (mc != null) {
+                BookTimelineMapper.currentAbsoluteBookPositionMs(mc, book)
+            } else {
+                _uiState.value.positionMs
+            }
             scope.launch {
                 repository.updateBookPosition(
                     book = book,
-                    positionMs = controller?.currentPosition ?: _uiState.value.positionMs,
+                    positionMs = pos,
                     durationMs = _uiState.value.durationMs,
                     playbackSpeed = clamped,
                     syncPolicy = RemotePositionSyncPolicy.DEBOUNCED_SEEK

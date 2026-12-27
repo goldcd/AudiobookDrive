@@ -28,9 +28,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudQueue
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
@@ -77,9 +79,12 @@ import androidx.compose.ui.unit.dp
 import com.goldcd.audiobookdrive.model.AppSettings
 import com.goldcd.audiobookdrive.model.AudiobookEntry
 import com.goldcd.audiobookdrive.model.BookPlaybackState
+import com.goldcd.audiobookdrive.model.ChapterSegmentationMode
 import com.goldcd.audiobookdrive.model.LibraryMount
 import com.goldcd.audiobookdrive.model.LibrarySortOption
+import com.goldcd.audiobookdrive.model.MetadataSourceStatus
 import com.goldcd.audiobookdrive.model.SyncStatus
+import com.goldcd.audiobookdrive.multiformat.EditBookMetadataDialog
 import com.goldcd.audiobookdrive.ui.LibraryFilterState
 import com.goldcd.audiobookdrive.ui.components.BookCoverArtwork
 import com.goldcd.audiobookdrive.ui.theme.LocalIsCompactScreen
@@ -95,6 +100,8 @@ fun ManageLibraryScreen(
     totalBooksCount: Int,
     downloadedCount: Int,
     unlinkedLocalCount: Int,
+    generatedMetadataCount: Int,
+    editedMetadataCount: Int,
     localStorageBytes: Long,
     filterState: LibraryFilterState,
     bookStates: Map<String, BookPlaybackState>,
@@ -106,9 +113,12 @@ fun ManageLibraryScreen(
     onOpenDrawer: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onSelectLibraryFilter: (String) -> Unit,
+    onSelectMetadataFilter: (MetadataSourceStatus?) -> Unit,
     onSelectSortOption: (LibrarySortOption) -> Unit,
     onToggleSortDirection: () -> Unit,
     onToggleLocalStorage: (AudiobookEntry, Boolean) -> Unit,
+    onSaveBookOverride: (bookId: String, title: String, author: String, narrator: String, mode: ChapterSegmentationMode) -> Unit,
+    onResetBookOverride: (bookId: String) -> Unit,
     onPlayLocalBook: (AudiobookEntry) -> Unit,
     onRefreshLibrary: () -> Unit,
     onOpenDrivePicker: () -> Unit
@@ -121,6 +131,7 @@ fun ManageLibraryScreen(
     }
     val listState = rememberLazyListState()
     var expandedBookIds by remember { mutableStateOf(setOf<String>()) }
+    var editingBookId by remember { mutableStateOf<String?>(null) }
     var pendingScrollToTopAfterRefresh by remember { mutableStateOf(false) }
     var pendingUnlinkedDeleteBook by remember { mutableStateOf<AudiobookEntry?>(null) }
     var pendingMobileDataDownloadBook by remember { mutableStateOf<AudiobookEntry?>(null) }
@@ -133,11 +144,12 @@ fun ManageLibraryScreen(
         }
     }
 
-    // Scroll to index 0 whenever sort/library filter changes so the top result is immediately visible
+    // Scroll to index 0 whenever sort/library/metadata filter changes so the top result is immediately visible
     LaunchedEffect(
         filterState.sortOption,
         filterState.sortAscending,
-        filterState.selectedLibraryId
+        filterState.selectedLibraryId,
+        filterState.selectedMetadataFilter
     ) {
         if (books.isNotEmpty()) {
             listState.scrollToItem(0)
@@ -327,7 +339,8 @@ fun ManageLibraryScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     FilterChip(
-                        selected = filterState.selectedLibraryId == LibraryFilterState.FILTER_ALL_LIBRARIES,
+                        selected = filterState.selectedLibraryId == LibraryFilterState.FILTER_ALL_LIBRARIES &&
+                            filterState.selectedMetadataFilter == null,
                         onClick = { onSelectLibraryFilter(LibraryFilterState.FILTER_ALL_LIBRARIES) },
                         label = { Text("All", maxLines = 1, softWrap = false) }
                     )
@@ -389,6 +402,44 @@ fun ManageLibraryScreen(
                             }
                         )
                     }
+
+                    FilterChip(
+                        selected = filterState.selectedMetadataFilter == MetadataSourceStatus.GENERATED,
+                        onClick = { onSelectMetadataFilter(MetadataSourceStatus.GENERATED) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.AutoAwesome,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = "Generated ($generatedMetadataCount)",
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    )
+
+                    FilterChip(
+                        selected = filterState.selectedMetadataFilter == MetadataSourceStatus.EDITED,
+                        onClick = { onSelectMetadataFilter(MetadataSourceStatus.EDITED) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Edit,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = "Edited ($editedMetadataCount)",
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    )
 
                     FilterChip(
                         selected = false,
@@ -516,6 +567,7 @@ fun ManageLibraryScreen(
                             isExpanded = isExpanded,
                             coverFile = resolveCoverFile(book),
                             onToggleExpand = toggleExpand,
+                            onEditMetadata = { editingBookId = book.id },
                             onToggleLocal = { desired ->
                                 if (desired) {
                                     requestDownloadWithMobileCheck(book)
@@ -538,6 +590,23 @@ fun ManageLibraryScreen(
                 }
             }
         }
+    }
+
+    val editingBook = remember(editingBookId, books) {
+        editingBookId?.let { targetId -> books.firstOrNull { it.id == targetId } }
+    }
+    editingBook?.let { targetBook ->
+        EditBookMetadataDialog(
+            book = targetBook,
+            generatedChapterMinutes = settings.generatedChapterMinutes,
+            onDismiss = { editingBookId = null },
+            onSave = { newTitle, newAuthor, newNarrator, newMode ->
+                onSaveBookOverride(targetBook.id, newTitle, newAuthor, newNarrator, newMode)
+            },
+            onResetToAuto = {
+                onResetBookOverride(targetBook.id)
+            }
+        )
     }
 
     pendingMobileDataDownloadBook?.let { mobileBook ->
@@ -616,6 +685,7 @@ private fun LibraryBookCard(
     isExpanded: Boolean,
     coverFile: File?,
     onToggleExpand: () -> Unit,
+    onEditMetadata: () -> Unit,
     onToggleLocal: (Boolean) -> Unit,
     onClickCard: () -> Unit
 ) {
@@ -801,11 +871,72 @@ private fun LibraryBookCard(
                 }
             }
 
-            // Expanded details Drawer: Narrator, Source Library, Relative Path, and Synopsis
+            // Expanded details Drawer: Metadata status + Edit pencil, Narrator, Source Library, Path, and Synopsis
             if (isExpanded) {
                 Spacer(modifier = Modifier.height(8.dp))
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    val statusText = when (book.metadataStatus) {
+                        MetadataSourceStatus.GENERATED ->
+                            "Generated metadata • Chapters: ${book.activeChapterMode.label}"
+                        MetadataSourceStatus.EDITED ->
+                            "Edited metadata • Chapters: ${book.activeChapterMode.label}"
+                        MetadataSourceStatus.EMBEDDED ->
+                            "Embedded M4B metadata"
+                    }
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = if (book.metadataStatus != MetadataSourceStatus.EMBEDDED) {
+                            FontWeight.SemiBold
+                        } else {
+                            FontWeight.Normal
+                        },
+                        color = when (book.metadataStatus) {
+                            MetadataSourceStatus.EDITED -> MaterialTheme.colorScheme.primary
+                            MetadataSourceStatus.GENERATED -> MaterialTheme.colorScheme.secondary
+                            MetadataSourceStatus.EMBEDDED -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable { onEditMetadata() }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Edit,
+                                contentDescription = "Edit metadata",
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "Edit",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
 
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (book.narrator.isNotBlank() &&
@@ -839,8 +970,13 @@ private fun LibraryBookCard(
 
                     val displayPath = book.relativePath.ifBlank { book.fileName }
                     if (displayPath.isNotBlank()) {
+                        val fileCountSuffix = if (book.tracks.size > 1) {
+                            " (${book.tracks.size} audio files)"
+                        } else {
+                            ""
+                        }
                         Text(
-                            text = "File: $displayPath",
+                            text = "Path: $displayPath$fileCountSuffix",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

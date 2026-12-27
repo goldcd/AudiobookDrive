@@ -303,6 +303,36 @@ fun SettingsScreen(
                         )
                     }
                 }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                HorizontalDivider()
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Text(
+                    text = "Generated Chapter Length",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = "Virtual chapter duration for single-file books or books set to By Duration.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(15, 30, 45, 60).forEach { mins ->
+                        FilterChip(
+                            selected = settings.generatedChapterMinutes == mins,
+                            onClick = { onUpdateSettings { it.copy(generatedChapterMinutes = mins) } },
+                            label = { Text("${mins}m", maxLines = 1, softWrap = false) }
+                        )
+                    }
+                }
             }
         }
     }

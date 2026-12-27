@@ -11,8 +11,10 @@ import com.goldcd.audiobookdrive.drive.DriveAuthOutcome
 import com.goldcd.audiobookdrive.model.AppSettings
 import com.goldcd.audiobookdrive.model.AudiobookEntry
 import com.goldcd.audiobookdrive.model.ChapterInfo
+import com.goldcd.audiobookdrive.model.ChapterSegmentationMode
 import com.goldcd.audiobookdrive.model.DriveFolderItem
 import com.goldcd.audiobookdrive.model.LibrarySortOption
+import com.goldcd.audiobookdrive.model.MetadataSourceStatus
 import com.goldcd.audiobookdrive.model.SyncStatus
 import com.goldcd.audiobookdrive.model.SyncedPlayerState
 import com.goldcd.audiobookdrive.model.ThemePreference
@@ -23,6 +25,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -68,7 +71,8 @@ data class LibraryFilterState(
     val searchQuery: String = "",
     val sortOption: LibrarySortOption = LibrarySortOption.DATE_ADDED,
     val sortAscending: Boolean = false,
-    val selectedLibraryId: String = FILTER_ALL_LIBRARIES
+    val selectedLibraryId: String = FILTER_ALL_LIBRARIES,
+    val selectedMetadataFilter: MetadataSourceStatus? = null
 ) {
     companion object {
         const val FILTER_ALL_LIBRARIES = "__all_libraries__"
@@ -118,6 +122,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         books.count { b -> b.isDownloaded && (b.libraryId == null || b.libraryId !in mountedIds) }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
+    val generatedMetadataCount: StateFlow<Int> = allBooks
+        .map { books -> books.count { it.metadataStatus == MetadataSourceStatus.GENERATED } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+
+    val editedMetadataCount: StateFlow<Int> = allBooks
+        .map { books -> books.count { it.metadataStatus == MetadataSourceStatus.EDITED } }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+
     val localStorageBytes: StateFlow<Long> = combine(allBooks, downloadProgress) { _, _ ->
         repository.getLocalStorageUsedBytes()
     }.stateIn(viewModelScope, SharingStarted.Eagerly, repository.getLocalStorageUsedBytes())
@@ -151,11 +163,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             else -> books.filter { it.libraryId == effectiveFilterId }
         }
 
-        val q = filter.searchQuery.trim().lowercase()
-        val matched = if (q.isEmpty()) {
+        val byMetadata = if (filter.selectedMetadataFilter == null) {
             byLibrary
         } else {
-            byLibrary.filter { b ->
+            byLibrary.filter { it.metadataStatus == filter.selectedMetadataFilter }
+        }
+
+        val q = filter.searchQuery.trim().lowercase()
+        val matched = if (q.isEmpty()) {
+            byMetadata
+        } else {
+            byMetadata.filter { b ->
                 b.title.lowercase().contains(q) ||
                     b.author.lowercase().contains(q) ||
                     b.narrator.lowercase().contains(q) ||
@@ -208,7 +226,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setLibraryFilter(libraryId: String) {
-        _filterState.update { it.copy(selectedLibraryId = libraryId) }
+        _filterState.update { cur ->
+            if (libraryId == LibraryFilterState.FILTER_ALL_LIBRARIES) {
+                cur.copy(selectedLibraryId = libraryId, selectedMetadataFilter = null)
+            } else {
+                cur.copy(selectedLibraryId = libraryId)
+            }
+        }
+    }
+
+    fun setMetadataFilter(status: MetadataSourceStatus?) {
+        _filterState.update { cur ->
+            val next = if (cur.selectedMetadataFilter == status) null else status
+            cur.copy(selectedMetadataFilter = next)
+        }
     }
 
     fun setSortOption(option: LibrarySortOption) {
@@ -246,6 +277,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun updateLibraryMount(libraryId: String, displayName: String, colorArgb: Long) {
         viewModelScope.launch {
             repository.updateLibraryMount(libraryId, displayName, colorArgb)
+        }
+    }
+
+    fun saveBookMetadataOverride(
+        bookId: String,
+        title: String,
+        author: String,
+        narrator: String,
+        chapterMode: ChapterSegmentationMode
+    ) {
+        viewModelScope.launch {
+            repository.saveBookMetadataOverride(bookId, title, author, narrator, chapterMode)
+        }
+    }
+
+    fun clearBookMetadataOverride(bookId: String) {
+        viewModelScope.launch {
+            repository.clearBookMetadataOverride(bookId)
         }
     }
 

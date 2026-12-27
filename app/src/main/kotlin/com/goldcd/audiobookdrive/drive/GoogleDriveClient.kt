@@ -2,6 +2,9 @@ package com.goldcd.audiobookdrive.drive
 
 import com.goldcd.audiobookdrive.m4b.ByteRangeSource
 import com.goldcd.audiobookdrive.model.DriveFolderItem
+import com.goldcd.audiobookdrive.multiformat.BookFolderClusterer
+import com.goldcd.audiobookdrive.multiformat.DriveScannedNode
+import com.goldcd.audiobookdrive.multiformat.ScannedNodeKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -333,6 +336,88 @@ class GoogleDriveClient(private val authManager: GoogleAuthManager) {
                             relativePath = childRelPath,
                             sizeBytes = size,
                             dateAddedEpochMs = if (addedMs > 0) addedMs else System.currentTimeMillis()
+                        )
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    /**
+     * Single-pass read-only traversal returning raw folders, audio files (`.m4b`, `.m4a`, `.mp3`),
+     * cover images, and `.nfo` sidecars for isolated clustering in `BookFolderClusterer`.
+     */
+    suspend fun listLibraryNodesRecursive(rootFolderId: String): List<DriveScannedNode> {
+        val results = mutableListOf<DriveScannedNode>()
+        val queue = ArrayDeque<Pair<String, String>>() // folderId to relativePrefix
+        val visited = HashSet<String>()
+        queue.add(rootFolderId to "")
+
+        while (queue.isNotEmpty()) {
+            coroutineContext.ensureActive()
+            val (folderId, prefix) = queue.removeFirst()
+            if (!visited.add(folderId)) continue
+
+            val escapedFolder = escapeDriveQueryValue(folderId)
+            val query = "'$escapedFolder' in parents and trashed = false"
+            val children = fetchAllFiles(
+                query = query,
+                fields = "nextPageToken,files(id,name,mimeType,size,createdTime,modifiedTime,shortcutDetails(targetId,targetMimeType))",
+                space = SPACE_DRIVE
+            )
+
+            for (child in children) {
+                val childRelPath = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
+                val addedMs = parseIsoEpochMs(child.createdTime ?: child.modifiedTime)
+                    .let { if (it > 0L) it else System.currentTimeMillis() }
+
+                when {
+                    child.mimeType == FOLDER_MIME -> {
+                        if (child.name != LEGACY_SYNC_BACKUP_FOLDER_NAME) {
+                            results += DriveScannedNode(
+                                id = child.id,
+                                parentFolderId = folderId,
+                                name = child.name,
+                                relativePath = childRelPath,
+                                kind = ScannedNodeKind.FOLDER,
+                                dateAddedEpochMs = addedMs
+                            )
+                            queue.add(child.id to childRelPath)
+                        }
+                    }
+
+                    child.mimeType == SHORTCUT_MIME &&
+                        child.shortcutDetails?.targetMimeType == FOLDER_MIME &&
+                        !child.shortcutDetails.targetId.isNullOrBlank() -> {
+                        val targetFolderId = child.shortcutDetails.targetId
+                        results += DriveScannedNode(
+                            id = targetFolderId,
+                            parentFolderId = folderId,
+                            name = child.name,
+                            relativePath = childRelPath,
+                            kind = ScannedNodeKind.FOLDER,
+                            dateAddedEpochMs = addedMs
+                        )
+                        queue.add(targetFolderId to childRelPath)
+                    }
+
+                    else -> {
+                        val kind = BookFolderClusterer.classifyFileName(child.name) ?: continue
+                        val targetId = if (child.mimeType == SHORTCUT_MIME) {
+                            child.shortcutDetails?.targetId ?: continue
+                        } else {
+                            child.id
+                        }
+                        val size = child.size?.toLongOrNull() ?: 0L
+                        results += DriveScannedNode(
+                            id = targetId,
+                            parentFolderId = folderId,
+                            name = child.name,
+                            relativePath = childRelPath,
+                            kind = kind,
+                            sizeBytes = size,
+                            dateAddedEpochMs = addedMs
                         )
                     }
                 }

@@ -62,6 +62,8 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
     val allBooks by viewModel.allBooks.collectAsStateWithLifecycle()
     val downloadedBooks by viewModel.downloadedBooks.collectAsStateWithLifecycle()
     val unlinkedLocalCount by viewModel.unlinkedLocalBooksCount.collectAsStateWithLifecycle()
+    val generatedMetadataCount by viewModel.generatedMetadataCount.collectAsStateWithLifecycle()
+    val editedMetadataCount by viewModel.editedMetadataCount.collectAsStateWithLifecycle()
     val localStorageBytes by viewModel.localStorageBytes.collectAsStateWithLifecycle()
     val filteredBooks by viewModel.filteredAndSortedBooks.collectAsStateWithLifecycle()
     val filterState by viewModel.filterState.collectAsStateWithLifecycle()
@@ -210,6 +212,8 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
                         totalBooksCount = allBooks.size,
                         downloadedCount = downloadedBooks.size,
                         unlinkedLocalCount = unlinkedLocalCount,
+                        generatedMetadataCount = generatedMetadataCount,
+                        editedMetadataCount = editedMetadataCount,
                         localStorageBytes = localStorageBytes,
                         filterState = filterState,
                         bookStates = syncedState.bookStates,
@@ -221,9 +225,12 @@ fun AudiobookDriveRoot(viewModel: AppViewModel = viewModel()) {
                         onOpenDrawer = { scope.launch { drawerState.open() } },
                         onSearchQueryChange = viewModel::setSearchQuery,
                         onSelectLibraryFilter = viewModel::setLibraryFilter,
+                        onSelectMetadataFilter = viewModel::setMetadataFilter,
                         onSelectSortOption = viewModel::setSortOption,
                         onToggleSortDirection = viewModel::toggleSortDirection,
                         onToggleLocalStorage = viewModel::toggleLocalStorage,
+                        onSaveBookOverride = viewModel::saveBookMetadataOverride,
+                        onResetBookOverride = viewModel::clearBookMetadataOverride,
                         onPlayLocalBook = { book ->
                             viewModel.selectBookForPlayback(book, autoPlay = true, switchToPlayer = true)
                         },

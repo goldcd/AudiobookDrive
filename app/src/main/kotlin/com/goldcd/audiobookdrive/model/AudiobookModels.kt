@@ -71,6 +71,50 @@ data class ChapterInfo(
 }
 
 @Serializable
+enum class MetadataSourceStatus(val label: String) {
+    EMBEDDED("Embedded"),
+    GENERATED("Generated"),
+    EDITED("Edited")
+}
+
+@Serializable
+enum class ChapterSegmentationMode(val label: String) {
+    EMBEDDED("Embedded"),
+    FILE("By File"),
+    DURATION("By Duration")
+}
+
+@Serializable
+data class AudioTrackFile(
+    val id: String,
+    val fileName: String,
+    val relativePath: String,
+    val sizeBytes: Long = 0L,
+    val durationMs: Long = 0L,
+    val trackTitle: String? = null,
+    val localFilePath: String? = null
+)
+
+@Serializable
+data class BookMetadataOverride(
+    val bookId: String,
+    val title: String? = null,
+    val author: String? = null,
+    val narrator: String? = null,
+    val chapterMode: ChapterSegmentationMode? = null,
+    val isCleared: Boolean = false,
+    val updatedAtEpochMs: Long = 0L
+) {
+    val isActive: Boolean
+        get() = !isCleared && (
+            !title.isNullOrBlank() ||
+                !author.isNullOrBlank() ||
+                narrator != null ||
+                chapterMode != null
+            )
+}
+
+@Serializable
 data class AudiobookEntry(
     val id: String,
     val provider: LibraryProvider = LibraryProvider.GOOGLE_DRIVE,
@@ -87,6 +131,15 @@ data class AudiobookEntry(
     val dateAddedEpochMs: Long = 0L,
     val durationMs: Long = 0L,
     val chapters: List<ChapterInfo> = emptyList(),
+    val tracks: List<AudioTrackFile> = emptyList(),
+    val embeddedChapters: List<ChapterInfo> = emptyList(),
+    val baseTitle: String = "",
+    val baseAuthor: String = "",
+    val baseNarrator: String = "",
+    val baseMetadataStatus: MetadataSourceStatus = MetadataSourceStatus.EMBEDDED,
+    val defaultChapterMode: ChapterSegmentationMode = ChapterSegmentationMode.EMBEDDED,
+    val metadataStatus: MetadataSourceStatus = MetadataSourceStatus.EMBEDDED,
+    val activeChapterMode: ChapterSegmentationMode = ChapterSegmentationMode.EMBEDDED,
     val coverCacheFileName: String? = null,
     val coverBase64Thumb: String? = null,
     val isDownloaded: Boolean = false,
@@ -95,6 +148,9 @@ data class AudiobookEntry(
 ) {
     val effectiveRemoteFileId: String?
         get() = remoteFileId ?: driveFileId
+
+    val isMultiTrack: Boolean
+        get() = tracks.isNotEmpty()
 
     fun chapterAt(positionMs: Long): ChapterInfo? {
         if (chapters.isEmpty()) return null
@@ -160,6 +216,7 @@ data class AppSettings(
     val skipBackSec: Int = 30,
     val smartRewindEnabled: Boolean = true,
     val warnOnMobileDataDownload: Boolean = true,
+    val generatedChapterMinutes: Int = 30,
     val defaultPlaybackSpeed: Float = 1.0f,
     val showChapterRemainingTime: Boolean = false,
     val defaultSort: LibrarySortOption = LibrarySortOption.DATE_ADDED,
@@ -202,7 +259,8 @@ data class SyncedPlayerState(
     val schemaVersion: Int = 2,
     val updatedAtEpochMs: Long = 0L,
     val settings: AppSettings = AppSettings(),
-    val bookStates: Map<String, BookPlaybackState> = emptyMap()
+    val bookStates: Map<String, BookPlaybackState> = emptyMap(),
+    val bookOverrides: Map<String, BookMetadataOverride> = emptyMap()
 ) {
     fun migratedIfNeeded(): SyncedPlayerState {
         val migratedSettings = settings.migratedIfNeeded()
