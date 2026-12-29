@@ -22,7 +22,6 @@ import com.goldcd.audiobookdrive.model.LibrarySourceMode
 import com.goldcd.audiobookdrive.model.SyncStatus
 import com.goldcd.audiobookdrive.model.SyncedCatalog
 import com.goldcd.audiobookdrive.model.SyncedPlayerState
-import com.goldcd.audiobookdrive.multiformat.BookFolderClusterer
 import com.goldcd.audiobookdrive.multiformat.ClusteredMultiFormatBook
 import com.goldcd.audiobookdrive.multiformat.MultiFormatBookFacade
 import kotlinx.coroutines.CancellationException
@@ -942,9 +941,10 @@ class LibraryRepository(
                     }
 
                     mountErrors[mount.id] = null
-                    val clustered = BookFolderClusterer.cluster(
+                    val clustered = MultiFormatBookFacade.clusterScannedLibrary(
                         rootFolderId = mount.remoteFolderId,
-                        nodes = scanResult.getOrThrow()
+                        nodes = scanResult.getOrThrow(),
+                        driveClient = driveClient
                     )
 
                     val multiFormatClustersById = HashMap<String, ClusteredMultiFormatBook>()
@@ -1032,7 +1032,7 @@ class LibraryRepository(
                                             )
                                         } else {
                                             var hadEmbeddedTitleAndAuthor = false
-                                            val parsed: ParsedM4bMetadata = runCatching {
+                                            val rawParsed: ParsedM4bMetadata = runCatching {
                                                 val localFile = item.localFilePath?.let(::File)?.takeIf { it.exists() }
                                                 val rangeSource = if (localFile != null) {
                                                     FileByteRangeSource(localFile)
@@ -1053,6 +1053,14 @@ class LibraryRepository(
                                             }.getOrElse {
                                                 M4bMetadataParser.fallbackFromFileName(item.fileName)
                                             }
+
+                                            val parsed = MultiFormatBookFacade.enrichFolderWrappedM4bIfMissingFields(
+                                                parsed = rawParsed,
+                                                fileName = item.fileName,
+                                                hadEmbeddedTitleAndAuthor = hadEmbeddedTitleAndAuthor,
+                                                folderContext = clustered.m4bFolderContexts[item.id],
+                                                driveClient = driveClient
+                                            )
 
                                             val (coverFile, thumbB64) = cacheCoverArt(item.id, parsed.coverBytes)
                                             val classifiedM4b = MultiFormatBookFacade.classifyParsedM4bEntry(

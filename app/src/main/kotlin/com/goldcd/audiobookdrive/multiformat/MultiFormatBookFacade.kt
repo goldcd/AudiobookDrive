@@ -4,6 +4,7 @@ import com.goldcd.audiobookdrive.drive.GoogleDriveClient
 import com.goldcd.audiobookdrive.m4b.ByteRangeSource
 import com.goldcd.audiobookdrive.m4b.FileByteRangeSource
 import com.goldcd.audiobookdrive.m4b.M4bMetadataParser
+import com.goldcd.audiobookdrive.m4b.ParsedM4bMetadata
 import com.goldcd.audiobookdrive.model.AudioTrackFile
 import com.goldcd.audiobookdrive.model.AudiobookEntry
 import com.goldcd.audiobookdrive.model.BookMetadataOverride
@@ -32,6 +33,51 @@ object MultiFormatBookFacade {
     private const val DEFAULT_FALLBACK_BYTES_PER_MS = 16.0 // ~128 kbps fallback if header unreadable
     private const val MAX_SIDECAR_COVER_BYTES = 4 * 1024 * 1024L
     private const val MAX_NFO_BYTES = 64 * 1024
+    private const val MAX_M3U_BYTES = 256 * 1024L
+
+    /**
+     * Fetches any `.m3u` / `.m3u8` playlist files discovered in the scanned tree (bounded 4x parallel,
+     * 0 network calls if no playlists exist) so [BookFolderClusterer] can use them as the authoritative
+     * definition of track membership and playback order.
+     */
+    suspend fun clusterScannedLibrary(
+        rootFolderId: String,
+        nodes: List<DriveScannedNode>,
+        driveClient: GoogleDriveClient
+    ): LibraryClusterResult {
+        val m3uNodes = nodes.filter {
+            it.kind == ScannedNodeKind.PLAYLIST_M3U && it.sizeBytes in 1L..MAX_M3U_BYTES
+        }
+        if (m3uNodes.isEmpty()) {
+            return BookFolderClusterer.cluster(rootFolderId = rootFolderId, nodes = nodes)
+        }
+
+        val sem = Semaphore(4)
+        val parsedList = coroutineScope {
+            m3uNodes.map { plNode ->
+                async {
+                    sem.withPermit {
+                        runCatching {
+                            val bytes = driveClient.createRangeSource(plNode.id, plNode.sizeBytes)
+                                .readRange(0L, plNode.sizeBytes.toInt())
+                            M3uPlaylistParser.parse(
+                                playlistFileId = plNode.id,
+                                rawBytes = bytes,
+                                isM3u8Extension = plNode.name.endsWith(".m3u8", ignoreCase = true)
+                            )
+                        }.getOrNull()
+                    }
+                }
+            }.awaitAll()
+        }.filterNotNull()
+
+        val playlistsById = parsedList.associateBy { it.playlistFileId }
+        return BookFolderClusterer.cluster(
+            rootFolderId = rootFolderId,
+            nodes = nodes,
+            parsedPlaylists = playlistsById
+        )
+    }
 
     /**
      * Normalizes a newly parsed single-file `.m4b` entry so chapterless or filename-fallback M4Bs
@@ -65,6 +111,79 @@ object MultiFormatBookFacade {
             activeChapterMode = defaultMode
         )
     }
+
+    /**
+     * Fills missing cover art, narrator, description, or fallback title/author on a standalone
+     * `.m4b` file when it lives inside its own folder alongside a `cover.jpg` or `.nfo`.
+     * Never overrides embedded `.m4b` tags or artwork when already present.
+     */
+    suspend fun enrichFolderWrappedM4bIfMissingFields(
+        parsed: ParsedM4bMetadata,
+        fileName: String,
+        hadEmbeddedTitleAndAuthor: Boolean,
+        folderContext: M4bFolderContext?,
+        driveClient: GoogleDriveClient
+    ): ParsedM4bMetadata = runCatching {
+        if (folderContext == null) return parsed
+
+        val sidecarCover = if (parsed.coverBytes == null) {
+            folderContext.imageFiles
+                .firstOrNull { it.sizeBytes in 512L..MAX_SIDECAR_COVER_BYTES }
+                ?.let { img ->
+                    runCatching {
+                        driveClient.createRangeSource(img.id, img.sizeBytes)
+                            .readRange(0L, img.sizeBytes.toInt())
+                    }.getOrNull()
+                }
+        } else {
+            null
+        }
+
+        val needsTextFallback = !hadEmbeddedTitleAndAuthor ||
+            parsed.narrator.isNullOrBlank() ||
+            parsed.description.isNullOrBlank()
+
+        val nfo = if (needsTextFallback) {
+            folderContext.nfoFiles.firstOrNull()?.let { nfoNode ->
+                runCatching {
+                    val len = nfoNode.sizeBytes.coerceIn(1L, MAX_NFO_BYTES.toLong()).toInt()
+                    val bytes = driveClient.createRangeSource(nfoNode.id, nfoNode.sizeBytes.coerceAtLeast(len.toLong()))
+                        .readRange(0L, len)
+                    SidecarAndPathHeuristics.parseNfoBestEffort(bytes)
+                }.getOrNull()
+            } ?: ParsedNfoMetadata()
+        } else {
+            ParsedNfoMetadata()
+        }
+
+        val pathGuess = if (!hadEmbeddedTitleAndAuthor) {
+            SidecarAndPathHeuristics.inferFromFolderAndFileNames(
+                folderHierarchyNames = folderContext.folderHierarchyNames,
+                ancestorHintNames = emptyList(),
+                fileNames = listOf(fileName)
+            )
+        } else {
+            null
+        }
+
+        parsed.copy(
+            title = if (hadEmbeddedTitleAndAuthor) {
+                parsed.title
+            } else {
+                nfo.title ?: pathGuess?.title ?: parsed.title
+            },
+            author = if (hadEmbeddedTitleAndAuthor) {
+                parsed.author
+            } else {
+                nfo.author ?: pathGuess?.author ?: parsed.author
+            },
+            narrator = parsed.narrator?.takeIf { it.isNotBlank() }
+                ?: nfo.narrator
+                ?: pathGuess?.narrator,
+            description = parsed.description?.takeIf { it.isNotBlank() } ?: nfo.description,
+            coverBytes = parsed.coverBytes ?: sidecarCover
+        )
+    }.getOrDefault(parsed)
 
     /**
      * Projects user overrides from `SyncedPlayerState.bookOverrides` and dynamically computes
@@ -390,6 +509,9 @@ object MultiFormatBookFacade {
             firstDesc = mp3.description
             firstDurationMs = mp3.durationMs
             embeddedCoverBytes = mp3.coverBytes
+            if (cluster.audioFiles.size == 1 && mp3.chapters.size >= 2) {
+                singleFileEmbeddedChapters = mp3.chapters
+            }
         }
 
         // Resolve best-effort Book Title, Author, Narrator, and Description
@@ -417,7 +539,8 @@ object MultiFormatBookFacade {
 
         val resolvedNarrator = listOfNotNull(
             nfoMeta.narrator,
-            firstNarrator?.let(SidecarAndPathHeuristics::normalizePersonName)
+            firstNarrator?.let(SidecarAndPathHeuristics::normalizePersonName),
+            pathGuess.narrator
         ).firstOrNull { it.isNotBlank() }.orEmpty()
 
         val resolvedDescription = listOfNotNull(
@@ -433,8 +556,10 @@ object MultiFormatBookFacade {
         }
 
         val totalTracks = cluster.audioFiles.size
+        val firstHint = cluster.m3uTrackHints[firstNode.id]
         val enrichedTracks = if (totalTracks == 1) {
             val dur = firstDurationMs.takeIf { it > 0L }
+                ?: firstHint?.durationMs?.takeIf { it > 0L }
                 ?: (firstNode.sizeBytes / bytesPerMsEstimate).toLong()
             listOf(
                 AudioTrackFile(
@@ -446,7 +571,7 @@ object MultiFormatBookFacade {
                     trackTitle = SidecarAndPathHeuristics.buildFileChapterTitle(
                         indexZeroBased = 0,
                         totalTracks = 1,
-                        rawTrackTagTitle = firstTrackTitle,
+                        rawTrackTagTitle = firstTrackTitle ?: firstHint?.title,
                         fileName = firstNode.name,
                         bookTitle = resolvedBookTitle
                     )
@@ -457,8 +582,10 @@ object MultiFormatBookFacade {
             coroutineScope {
                 cluster.audioFiles.mapIndexed { idx, node ->
                     async {
+                        val hint = cluster.m3uTrackHints[node.id]
                         if (idx == 0) {
                             val dur0 = firstDurationMs.takeIf { it > 0L }
+                                ?: hint?.durationMs?.takeIf { it > 0L }
                                 ?: (node.sizeBytes / bytesPerMsEstimate).toLong()
                             AudioTrackFile(
                                 id = node.id,
@@ -469,7 +596,7 @@ object MultiFormatBookFacade {
                                 trackTitle = SidecarAndPathHeuristics.buildFileChapterTitle(
                                     indexZeroBased = 0,
                                     totalTracks = totalTracks,
-                                    rawTrackTagTitle = firstTrackTitle,
+                                    rawTrackTagTitle = firstTrackTitle ?: hint?.title,
                                     fileName = node.name,
                                     bookTitle = resolvedBookTitle
                                 )
@@ -480,6 +607,7 @@ object MultiFormatBookFacade {
                                     idx = idx,
                                     totalTracks = totalTracks,
                                     node = node,
+                                    m3uHint = hint,
                                     bookId = placeholder.id,
                                     bookTitle = resolvedBookTitle,
                                     audiobooksDir = audiobooksDir,
@@ -492,13 +620,13 @@ object MultiFormatBookFacade {
                 }.awaitAll()
             }
         } else {
-            // > 12 tracks (e.g. 69-track books): estimate tracks 2..N instantaneously from file size
-            // without 68 extra HTTP requests; upgraded to exact local headers on download!
+            // > 12 tracks: use #EXTINF duration/title from .m3u when present, else scale from Track 1 bitrate
             cluster.audioFiles.mapIndexed { idx, node ->
-                val dur = if (idx == 0 && firstDurationMs > 0L) {
-                    firstDurationMs
-                } else {
-                    (node.sizeBytes / bytesPerMsEstimate).toLong().coerceAtLeast(1_000L)
+                val hint = cluster.m3uTrackHints[node.id]
+                val dur = when {
+                    idx == 0 && firstDurationMs > 0L -> firstDurationMs
+                    hint?.durationMs != null && hint.durationMs > 0L -> hint.durationMs
+                    else -> (node.sizeBytes / bytesPerMsEstimate).toLong().coerceAtLeast(1_000L)
                 }
                 AudioTrackFile(
                     id = node.id,
@@ -509,7 +637,7 @@ object MultiFormatBookFacade {
                     trackTitle = SidecarAndPathHeuristics.buildFileChapterTitle(
                         indexZeroBased = idx,
                         totalTracks = totalTracks,
-                        rawTrackTagTitle = if (idx == 0) firstTrackTitle else null,
+                        rawTrackTagTitle = (if (idx == 0) firstTrackTitle else null) ?: hint?.title,
                         fileName = node.name,
                         bookTitle = resolvedBookTitle
                     )
@@ -562,6 +690,7 @@ object MultiFormatBookFacade {
         idx: Int,
         totalTracks: Int,
         node: DriveScannedNode,
+        m3uHint: M3uTrackHint?,
         bookId: String,
         bookTitle: String,
         audiobooksDir: File,
@@ -588,7 +717,9 @@ object MultiFormatBookFacade {
             parsed.title to parsed.durationMs
         }
 
-        val resolvedDur = durMs.takeIf { it > 0L } ?: (node.sizeBytes / fallbackBytesPerMs).toLong()
+        val resolvedDur = durMs.takeIf { it > 0L }
+            ?: m3uHint?.durationMs?.takeIf { it > 0L }
+            ?: (node.sizeBytes / fallbackBytesPerMs).toLong()
         AudioTrackFile(
             id = node.id,
             fileName = node.name,
@@ -598,7 +729,7 @@ object MultiFormatBookFacade {
             trackTitle = SidecarAndPathHeuristics.buildFileChapterTitle(
                 indexZeroBased = idx,
                 totalTracks = totalTracks,
-                rawTrackTagTitle = rawTitle,
+                rawTrackTagTitle = rawTitle ?: m3uHint?.title,
                 fileName = node.name,
                 bookTitle = bookTitle
             )
@@ -609,11 +740,12 @@ object MultiFormatBookFacade {
             fileName = node.name,
             relativePath = node.relativePath,
             sizeBytes = node.sizeBytes,
-            durationMs = (node.sizeBytes / fallbackBytesPerMs).toLong().coerceAtLeast(1_000L),
+            durationMs = m3uHint?.durationMs?.takeIf { it > 0L }
+                ?: (node.sizeBytes / fallbackBytesPerMs).toLong().coerceAtLeast(1_000L),
             trackTitle = SidecarAndPathHeuristics.buildFileChapterTitle(
                 indexZeroBased = idx,
                 totalTracks = totalTracks,
-                rawTrackTagTitle = null,
+                rawTrackTagTitle = m3uHint?.title,
                 fileName = node.name,
                 bookTitle = bookTitle
             )

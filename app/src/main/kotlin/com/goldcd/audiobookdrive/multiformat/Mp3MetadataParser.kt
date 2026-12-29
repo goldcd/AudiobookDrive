@@ -1,6 +1,8 @@
 package com.goldcd.audiobookdrive.multiformat
 
 import com.goldcd.audiobookdrive.m4b.ByteRangeSource
+import com.goldcd.audiobookdrive.m4b.CachedByteRangeSource
+import com.goldcd.audiobookdrive.model.ChapterInfo
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import kotlin.math.min
@@ -13,24 +15,26 @@ data class ParsedMp3Metadata(
     val narrator: String? = null,
     val description: String? = null,
     val durationMs: Long = 0L,
+    val chapters: List<ChapterInfo> = emptyList(),
     val coverBytes: ByteArray? = null
 )
 
 /**
- * Pure-Kotlin, fault-isolated MP3 metadata & duration parser over [ByteRangeSource].
+ * Pure-Kotlin, fault-isolated MP3 metadata, chapter & duration parser over [ByteRangeSource].
  * Supports:
- * - ID3v2.2, ID3v2.3, and ID3v2.4 text tags + `APIC`/`PIC` cover art
+ * - Sparse ID3v2.2, ID3v2.3, and ID3v2.4 walking (handles > 512 KB / multi-MB tags without truncating
+ *   text or `CHAP` frames that follow large `APIC` artwork)
+ * - Embedded ID3v2 `CHAP` chapter frames (startTimeMs, endTimeMs, and `TIT2` chapter sub-frames)
  * - ID3v1 128-byte footer fallback
  * - `Xing`, `Info`, and `VBRI` VBR frame headers for exact VBR duration
  * - MPEG-1 / MPEG-2 / MPEG-2.5 Layer III frame sync bitrate calculation for CBR duration
  */
 object Mp3MetadataParser {
 
-    private const val INITIAL_PROBE_BYTES = 64 * 1024
-    private const val MAX_TAG_READ_BYTES = 512 * 1024
+    private const val MAX_SINGLE_TEXT_FRAME_BYTES = 128 * 1024
     private const val MAX_COVER_BYTES = 5 * 1024 * 1024
+    private const val MAX_ID3_FRAMES = 512
 
-    // Bitrate tables in kbps [versionIndex][bitrateIndex] for Layer III
     private val BITRATES_MPEG1_L3 = intArrayOf(
         0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0
     )
@@ -42,6 +46,12 @@ object Mp3MetadataParser {
     private val SAMPLE_RATES_MPEG2 = intArrayOf(22050, 24000, 16000, 0)
     private val SAMPLE_RATES_MPEG25 = intArrayOf(11025, 12000, 8000, 0)
 
+    private data class RawId3Chapter(
+        val startMs: Long,
+        val endMs: Long,
+        val title: String?
+    )
+
     suspend fun parse(
         source: ByteRangeSource,
         includeCoverArt: Boolean = true,
@@ -50,8 +60,13 @@ object Mp3MetadataParser {
         val totalSize = source.totalSize
         if (totalSize < 32L) return ParsedMp3Metadata()
 
-        val headLen = min(INITIAL_PROBE_BYTES.toLong(), totalSize).toInt()
-        val head = source.readRange(0L, headLen)
+        val cached = if (source is CachedByteRangeSource) {
+            source
+        } else {
+            CachedByteRangeSource(source, blockSize = 64 * 1024)
+        }
+
+        val head = cached.readRange(0L, min(32L, totalSize).toInt())
         if (head.size < 16) return ParsedMp3Metadata()
 
         var title: String? = null
@@ -60,11 +75,12 @@ object Mp3MetadataParser {
         var albumArtist: String? = null
         var narrator: String? = null
         var composer: String? = null
-        var description: String? = null
+        val candidateComments = mutableListOf<String>()
         var coverBytes: ByteArray? = null
+        val rawChapters = mutableListOf<RawId3Chapter>()
         var audioStartOffset = 0L
 
-        // 1. Parse ID3v2 header if present
+        // 1. Walk ID3v2 frames sparsely (handles tags of any size, e.g. 735 KB+ with embedded art & CHAPs)
         if (head.size >= 10 &&
             head[0] == 'I'.code.toByte() &&
             head[1] == 'D'.code.toByte() &&
@@ -77,97 +93,107 @@ object Mp3MetadataParser {
             audioStartOffset = (10L + tagPayloadSize + if (hasFooter) 10L else 0L).coerceAtMost(totalSize)
 
             if (majorVer in 2..4 && tagPayloadSize > 0) {
-                val parseTagBytesLen = min(
-                    (10L + tagPayloadSize).coerceAtMost(totalSize),
-                    MAX_TAG_READ_BYTES.toLong()
-                ).toInt()
-                val tagBuf = if (parseTagBytesLen <= head.size) {
-                    head
-                } else {
-                    source.readRange(0L, parseTagBytesLen)
-                }
+                var pos = 10L
+                val tagLimit = (10L + tagPayloadSize).coerceAtMost(totalSize)
 
-                var pos = 10
-                // Skip optional extended header
-                if ((flags and 0x40) != 0 && pos + 4 <= tagBuf.size) {
-                    val extSize = if (majorVer == 4) readSynchsafeInt(tagBuf, pos) else readUInt32(tagBuf, pos).toInt()
-                    if (extSize > 0) {
-                        pos += if (majorVer == 3) 4 + extSize else extSize
+                if ((flags and 0x40) != 0 && pos + 4L <= tagLimit) {
+                    val extHdr = cached.readRange(pos, 4)
+                    if (extHdr.size == 4) {
+                        val extSize = if (majorVer == 4) readSynchsafeInt(extHdr, 0) else readUInt32(extHdr, 0).toInt()
+                        if (extSize > 0) {
+                            pos += if (majorVer == 3) 4L + extSize else extSize.toLong()
+                        }
                     }
                 }
 
-                val tagLimit = min(10 + tagPayloadSize, tagBuf.size)
-                while (pos < tagLimit) {
-                    if (tagBuf[pos].toInt() == 0) break // Padding reached
+                var frameSteps = 0
+                while (pos < tagLimit && frameSteps < MAX_ID3_FRAMES) {
+                    frameSteps++
                     if (majorVer == 2) {
-                        if (pos + 6 > tagLimit) break
-                        val frameId = String(tagBuf, pos, 3, StandardCharsets.ISO_8859_1)
-                        val frameSize = ((tagBuf[pos + 3].toInt() and 0xFF) shl 16) or
-                            ((tagBuf[pos + 4].toInt() and 0xFF) shl 8) or
-                            (tagBuf[pos + 5].toInt() and 0xFF)
+                        if (pos + 6L > tagLimit) break
+                        val fHdr = cached.readRange(pos, 6)
+                        if (fHdr.size < 6 || fHdr[0].toInt() == 0) break
+                        val frameId = String(fHdr, 0, 3, StandardCharsets.ISO_8859_1)
+                        val frameSize = ((fHdr[3].toInt() and 0xFF) shl 16) or
+                            ((fHdr[4].toInt() and 0xFF) shl 8) or
+                            (fHdr[5].toInt() and 0xFF)
                         if (frameSize <= 0) break
-                        val dataStart = pos + 6
+                        val dataStart = pos + 6L
                         val dataEnd = dataStart + frameSize
-                        if (dataEnd <= tagBuf.size) {
+                        if (dataEnd > tagLimit) break
+
+                        if (frameId == "PIC") {
+                            if (includeCoverArt && coverBytes == null && frameSize <= MAX_COVER_BYTES) {
+                                val picBuf = cached.readRange(dataStart, frameSize)
+                                coverBytes = extractPicV22(picBuf, 0, picBuf.size)
+                            }
+                        } else if (frameSize <= MAX_SINGLE_TEXT_FRAME_BYTES &&
+                            frameId in setOf("TT2", "TAL", "TP1", "TP2", "TCM", "TP3", "COM")
+                        ) {
+                            val payload = cached.readRange(dataStart, frameSize)
                             when (frameId) {
-                                "TT2" -> title = decodeId3Text(tagBuf, dataStart, frameSize) ?: title
-                                "TAL" -> album = decodeId3Text(tagBuf, dataStart, frameSize) ?: album
-                                "TP1" -> author = decodeId3Text(tagBuf, dataStart, frameSize) ?: author
-                                "TP2" -> albumArtist = decodeId3Text(tagBuf, dataStart, frameSize) ?: albumArtist
-                                "TCM", "TP3" -> composer = decodeId3Text(tagBuf, dataStart, frameSize) ?: composer
-                                "COM" -> description = decodeId3Comment(tagBuf, dataStart, frameSize) ?: description
-                                "PIC" -> if (includeCoverArt && coverBytes == null) {
-                                    coverBytes = extractPicV22(tagBuf, dataStart, frameSize)
+                                "TT2" -> title = decodeId3Text(payload, 0, payload.size) ?: title
+                                "TAL" -> album = decodeId3Text(payload, 0, payload.size) ?: album
+                                "TP1" -> author = decodeId3Text(payload, 0, payload.size) ?: author
+                                "TP2" -> albumArtist = decodeId3Text(payload, 0, payload.size) ?: albumArtist
+                                "TCM", "TP3" -> composer = decodeId3Text(payload, 0, payload.size) ?: composer
+                                "COM" -> decodeId3Comment(payload, 0, payload.size)?.let {
+                                    candidateComments += it
                                 }
                             }
                         }
                         pos = dataEnd
                     } else {
-                        if (pos + 10 > tagLimit) break
-                        val frameId = String(tagBuf, pos, 4, StandardCharsets.ISO_8859_1)
+                        if (pos + 10L > tagLimit) break
+                        val fHdr = cached.readRange(pos, 10)
+                        if (fHdr.size < 10 || fHdr[0].toInt() == 0) break
+                        val frameId = String(fHdr, 0, 4, StandardCharsets.ISO_8859_1)
                         if (!frameId.all { it in 'A'..'Z' || it in '0'..'9' }) break
                         val frameSize = if (majorVer == 4) {
-                            readSynchsafeInt(tagBuf, pos + 4)
+                            readSynchsafeInt(fHdr, 4)
                         } else {
-                            readUInt32(tagBuf, pos + 4).toInt()
+                            readUInt32(fHdr, 4).toInt()
                         }
                         if (frameSize <= 0) break
-                        val frameFlags2 = tagBuf[pos + 9].toInt() and 0xFF
+                        val frameFlags2 = fHdr[9].toInt() and 0xFF
                         val isCompressedOrEncrypted = (frameFlags2 and 0x0C) != 0
-                        val dataStart = pos + 10
+                        val dataStart = pos + 10L
                         val dataEnd = dataStart + frameSize
+                        if (dataEnd > tagLimit) break
 
                         if (!isCompressedOrEncrypted) {
-                            if (frameId == "APIC" && includeCoverArt && coverBytes == null && frameSize <= MAX_COVER_BYTES) {
-                                val apicBuf = if (dataEnd <= tagBuf.size) {
-                                    tagBuf.copyOfRange(dataStart, dataEnd)
-                                } else if (dataStart.toLong() + frameSize <= totalSize) {
-                                    source.readRange(dataStart.toLong(), frameSize)
-                                } else {
-                                    null
-                                }
-                                if (apicBuf != null) {
-                                    coverBytes = extractApicBytes(apicBuf)
-                                }
-                            } else if (dataEnd <= tagBuf.size) {
-                                when (frameId) {
-                                    "TIT2" -> title = decodeId3Text(tagBuf, dataStart, frameSize) ?: title
-                                    "TALB" -> album = decodeId3Text(tagBuf, dataStart, frameSize) ?: album
-                                    "TPE1" -> author = decodeId3Text(tagBuf, dataStart, frameSize) ?: author
-                                    "TPE2" -> albumArtist = decodeId3Text(tagBuf, dataStart, frameSize) ?: albumArtist
-                                    "TCOM", "TPE3" -> composer = decodeId3Text(tagBuf, dataStart, frameSize) ?: composer
-                                    "TXXX" -> {
-                                        val (descKey, txVal) = decodeId3Txxx(tagBuf, dataStart, frameSize)
-                                        if (descKey.equals("narrator", ignoreCase = true) ||
-                                            descKey.equals("reader", ignoreCase = true)
-                                        ) {
-                                            narrator = txVal ?: narrator
-                                        }
+                            when {
+                                frameId == "APIC" -> {
+                                    if (includeCoverArt && coverBytes == null && frameSize <= MAX_COVER_BYTES) {
+                                        val apicBuf = cached.readRange(dataStart, frameSize)
+                                        coverBytes = extractApicBytes(apicBuf)
                                     }
-                                    "COMM", "USLT" -> {
-                                        val comm = decodeId3Comment(tagBuf, dataStart, frameSize)
-                                        if (!comm.isNullOrBlank() && description == null) {
-                                            description = comm
+                                }
+                                frameId == "CHAP" && frameSize in 17..MAX_SINGLE_TEXT_FRAME_BYTES -> {
+                                    val chapBuf = cached.readRange(dataStart, frameSize)
+                                    parseId3ChapFrame(chapBuf, majorVer)?.let { rawChapters += it }
+                                }
+                                frameSize <= MAX_SINGLE_TEXT_FRAME_BYTES &&
+                                    frameId in setOf("TIT2", "TALB", "TPE1", "TPE2", "TCOM", "TPE3", "TXXX", "COMM", "USLT") -> {
+                                    val payload = cached.readRange(dataStart, frameSize)
+                                    when (frameId) {
+                                        "TIT2" -> title = decodeId3Text(payload, 0, payload.size) ?: title
+                                        "TALB" -> album = decodeId3Text(payload, 0, payload.size) ?: album
+                                        "TPE1" -> author = decodeId3Text(payload, 0, payload.size) ?: author
+                                        "TPE2" -> albumArtist = decodeId3Text(payload, 0, payload.size) ?: albumArtist
+                                        "TCOM", "TPE3" -> composer = decodeId3Text(payload, 0, payload.size) ?: composer
+                                        "TXXX" -> {
+                                            val (descKey, txVal) = decodeId3Txxx(payload, 0, payload.size)
+                                            if (descKey.equals("narrator", ignoreCase = true) ||
+                                                descKey.equals("reader", ignoreCase = true)
+                                            ) {
+                                                narrator = txVal ?: narrator
+                                            }
+                                        }
+                                        "COMM", "USLT" -> {
+                                            decodeId3Comment(payload, 0, payload.size)?.let {
+                                                candidateComments += it
+                                            }
                                         }
                                     }
                                 }
@@ -180,17 +206,15 @@ object Mp3MetadataParser {
         }
 
         // 2. Parse MPEG audio frame header right after ID3v2 for VBR (Xing/Info/VBRI) or CBR duration
-        val audioInspectWindow = if (audioStartOffset + 4096L <= head.size) {
-            head.copyOfRange(audioStartOffset.toInt(), min(head.size, audioStartOffset.toInt() + 16384))
-        } else if (audioStartOffset < totalSize) {
-            source.readRange(audioStartOffset, min(16384L, totalSize - audioStartOffset).toInt())
+        val audioInspectWindow = if (audioStartOffset < totalSize) {
+            cached.readRange(audioStartOffset, min(16384L, totalSize - audioStartOffset).toInt())
         } else {
             ByteArray(0)
         }
 
         var hasId3v1 = false
         if (allowId3v1TailRead && (title == null && album == null && author == null) && totalSize >= 128L) {
-            val tail = source.readRange(totalSize - 128L, 128)
+            val tail = cached.readRange(totalSize - 128L, 128)
             if (tail.size == 128 &&
                 tail[0] == 'T'.code.toByte() &&
                 tail[1] == 'A'.code.toByte() &&
@@ -204,7 +228,12 @@ object Mp3MetadataParser {
         }
 
         val audioBytes = (totalSize - audioStartOffset - if (hasId3v1) 128L else 0L).coerceAtLeast(0L)
-        val durationMs = parseMp3DurationMs(audioInspectWindow, audioBytes)
+        val parsedDurationMs = parseMp3DurationMs(audioInspectWindow, audioBytes)
+        val maxChapEndMs = rawChapters.maxOfOrNull { it.endMs.takeIf { e -> e in 1L..360_000_000L } ?: 0L } ?: 0L
+        val durationMs = parsedDurationMs.takeIf { it > 0L } ?: maxChapEndMs
+
+        val normalizedChapters = normalizeId3Chapters(rawChapters, durationMs)
+        val bestDescription = selectBestDescription(candidateComments)
 
         ParsedMp3Metadata(
             title = title?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) },
@@ -212,11 +241,77 @@ object Mp3MetadataParser {
             author = (author ?: albumArtist)?.takeIf { it.isNotBlank() },
             albumArtist = albumArtist?.takeIf { it.isNotBlank() },
             narrator = (narrator ?: composer)?.takeIf { it.isNotBlank() },
-            description = description?.takeIf { it.length >= 16 && !it.startsWith("Eng", ignoreCase = true) },
+            description = bestDescription,
             durationMs = durationMs,
+            chapters = normalizedChapters,
             coverBytes = coverBytes
         )
     }.getOrDefault(ParsedMp3Metadata())
+
+    /**
+     * Parses an ID3v2.3 / ID3v2.4 `CHAP` frame:
+     * `<element_id>\0` + `startTimeMs (4B)` + `endTimeMs (4B)` + `startOffset (4B)` + `endOffset (4B)`
+     * followed by optional embedded ID3 sub-frames (typically `TIT2` for the chapter title).
+     */
+    private fun parseId3ChapFrame(buf: ByteArray, majorVer: Int): RawId3Chapter? {
+        var nulPos = 0
+        while (nulPos < buf.size && buf[nulPos].toInt() != 0) nulPos++
+        val headerAfterId = nulPos + 1
+        if (headerAfterId + 16 > buf.size) return null
+
+        val startMs = readUInt32(buf, headerAfterId)
+        val rawEndMs = readUInt32(buf, headerAfterId + 4)
+        if (startMs == 0xFFFFFFFFL) return null
+        val endMs = if (rawEndMs == 0xFFFFFFFFL || rawEndMs < startMs) 0L else rawEndMs
+
+        var chapTitle: String? = null
+        var subPos = headerAfterId + 16
+        while (subPos + 10 <= buf.size) {
+            if (buf[subPos].toInt() == 0) break
+            val subId = String(buf, subPos, 4, StandardCharsets.ISO_8859_1)
+            if (!subId.all { it in 'A'..'Z' || it in '0'..'9' }) break
+            val subSize = if (majorVer == 4) {
+                readSynchsafeInt(buf, subPos + 4)
+            } else {
+                readUInt32(buf, subPos + 4).toInt()
+            }
+            if (subSize <= 0 || subPos + 10 + subSize > buf.size) break
+            if (subId == "TIT2" || subId == "TIT3") {
+                val decoded = decodeId3Text(buf, subPos + 10, subSize)
+                if (!decoded.isNullOrBlank() && (subId == "TIT2" || chapTitle == null)) {
+                    chapTitle = decoded
+                }
+            }
+            subPos += 10 + subSize
+        }
+
+        return RawId3Chapter(startMs = startMs, endMs = endMs, title = chapTitle)
+    }
+
+    private fun normalizeId3Chapters(
+        raw: List<RawId3Chapter>,
+        totalDurationMs: Long
+    ): List<ChapterInfo> {
+        if (raw.size < 2) return emptyList()
+        val sorted = raw.sortedBy { it.startMs }.distinctBy { it.startMs }
+        if (sorted.size < 2) return emptyList()
+
+        return sorted.mapIndexed { idx, item ->
+            val nextStart = sorted.getOrNull(idx + 1)?.startMs
+            val resolvedEnd = when {
+                nextStart != null && nextStart > item.startMs -> nextStart
+                item.endMs > item.startMs -> item.endMs
+                totalDurationMs > item.startMs -> totalDurationMs
+                else -> item.startMs + 60_000L
+            }
+            ChapterInfo(
+                index = idx,
+                title = item.title?.takeIf { it.isNotBlank() } ?: "Chapter ${idx + 1}",
+                startMs = item.startMs,
+                durationMs = (resolvedEnd - item.startMs).coerceAtLeast(1_000L)
+            )
+        }
+    }
 
     private fun parseMp3DurationMs(buf: ByteArray, totalAudioBytes: Long): Long {
         if (buf.size < 8 || totalAudioBytes <= 0L) return 0L
@@ -249,7 +344,6 @@ object Mp3MetadataParser {
                     if (bitrateKbps > 0 && sampleRate > 0) {
                         val samplesPerFrame = if (isMpeg1) 1152L else 576L
 
-                        // 1. Check Xing / Info VBR frame count header
                         val xingRelOffset = if (isMpeg1) {
                             if (channelMode == 3) 21 else 36
                         } else {
@@ -268,7 +362,6 @@ object Mp3MetadataParser {
                             }
                         }
 
-                        // 2. Check VBRI header (always at frame + 36)
                         val vPos = i + 36
                         if (vPos + 18 <= buf.size && matchesFourCc(buf, vPos, "VBRI")) {
                             val totalFrames = readUInt32(buf, vPos + 14)
@@ -277,7 +370,6 @@ object Mp3MetadataParser {
                             }
                         }
 
-                        // 3. Verify next frame sync if inside buffer to avoid false sync words, then use CBR
                         val padding = (b2 shr 1) and 0x01
                         val frameLen = if (isMpeg1) {
                             ((144 * bitrateKbps * 1000) / sampleRate) + padding
@@ -323,8 +415,44 @@ object Mp3MetadataParser {
         }
     }
 
+    private val HEX_NOISE_COMMENT_REGEX = Regex("""^(?:\s*[0-9A-Fa-f]{8}\s*){3,}$""")
+    private val ENCODER_SPAM_COMMENT_REGEX = Regex(
+        """^(?:fre:ac\b.*|exact audio copy.*|lame\b.*|lavf\d+.*|overdrive.*|eng<p>\s*)$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun selectBestDescription(candidates: List<String>): String? {
+        if (candidates.isEmpty()) return null
+        return candidates
+            .map { cleanHtmlAndEntities(it) }
+            .filter { text ->
+                text.length >= 20 &&
+                    !HEX_NOISE_COMMENT_REGEX.matches(text) &&
+                    !ENCODER_SPAM_COMMENT_REGEX.matches(text)
+            }
+            .maxByOrNull { it.length }
+    }
+
+    private fun cleanHtmlAndEntities(raw: String): String {
+        var s = raw
+        s = s.replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), "\n")
+        s = s.replace(Regex("""</p\s*>""", RegexOption.IGNORE_CASE), "\n\n")
+        s = s.replace(Regex("""<[^>]{1,40}>"""), "")
+        s = s.replace("&rsquo;", "'")
+            .replace("&lsquo;", "'")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&ldquo;", "\"")
+            .replace("&rdquo;", "\"")
+            .replace("&quot;", "\"")
+            .replace("&ndash;", "–")
+            .replace("&mdash;", "—")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+        return s.replace(Regex("""\n{3,}"""), "\n\n").trim()
+    }
+
     private fun decodeId3Comment(buf: ByteArray, start: Int, len: Int): String? {
-        // Encoding (1) + Language (3) + Short Desc (NUL-terminated) + Actual Comment
         if (len <= 5 || start + len > buf.size) return null
         val enc = buf[start].toInt() and 0xFF
         val charset = charsetForId3Encoding(enc)
@@ -337,14 +465,12 @@ object Mp3MetadataParser {
     private fun extractApicBytes(apicPayload: ByteArray): ByteArray? {
         if (apicPayload.size < 16) return null
         val enc = apicPayload[0].toInt() and 0xFF
-        // Find end of NUL-terminated MIME string
         var cursor = 1
         while (cursor < apicPayload.size && apicPayload[cursor].toInt() != 0) cursor++
-        cursor++ // skip NUL
-        cursor++ // skip Picture Type byte (1 byte)
+        cursor++
+        cursor++
         if (cursor >= apicPayload.size) return null
 
-        // Skip NUL-terminated description (1-byte NUL for Latin1/UTF-8, 2-byte NUL for UTF-16)
         if (enc == 1 || enc == 2) {
             while (cursor + 1 < apicPayload.size &&
                 !(apicPayload[cursor].toInt() == 0 && apicPayload[cursor + 1].toInt() == 0)
@@ -357,7 +483,6 @@ object Mp3MetadataParser {
             cursor++
         }
 
-        // Verify or scan slightly forward for JPEG (FF D8) or PNG (89 50 4E 47) magic bytes
         if (cursor >= apicPayload.size) return null
         val imgStart = findImageMagicOffset(apicPayload, cursor) ?: cursor
         return if (apicPayload.size - imgStart >= 64) {
@@ -379,9 +504,9 @@ object Mp3MetadataParser {
         for (i in from.coerceAtLeast(0)..searchEnd) {
             val b0 = buf[i].toInt() and 0xFF
             val b1 = buf[i + 1].toInt() and 0xFF
-            if (b0 == 0xFF && b1 == 0xD8) return i // JPEG
+            if (b0 == 0xFF && b1 == 0xD8) return i
             if (b0 == 0x89 && b1 == 0x50 && buf[i + 2].toInt() == 0x4E && buf[i + 3].toInt() == 0x47) {
-                return i // PNG
+                return i
             }
         }
         return null
