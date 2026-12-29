@@ -382,7 +382,7 @@ object M4bMetadataParser {
                 "@wrt" -> composer = extractDataString(buf, pStart, pEnd) ?: composer
                 "@alb" -> album = extractDataString(buf, pStart, pEnd) ?: album
                 "desc", "ldes", "@des", "@cmt" -> {
-                    val str = extractDataString(buf, pStart, pEnd)
+                    val str = extractDataString(buf, pStart, pEnd)?.let(::stripHtmlIfPresent)
                     if (!str.isNullOrBlank() && (description == null || str.length > description!!.length)) {
                         description = str
                     }
@@ -411,6 +411,23 @@ object M4bMetadataParser {
     private fun extractDataString(buf: ByteArray, start: Int, end: Int): String? {
         val bytes = extractDataBytes(buf, start, end) ?: return null
         return bytes.toString(Charsets.UTF_8).trim('\u0000', ' ', '\t', '\r', '\n').takeIf { it.isNotEmpty() }
+    }
+
+    private fun stripHtmlIfPresent(text: String): String {
+        if ('<' !in text && '&' !in text) return text
+        return text
+            .replace(Regex("""(?i)<br\s*/?>"""), "\n")
+            .replace(Regex("""(?i)</p\s*>"""), "\n\n")
+            .replace(Regex("""<[^>]{1,120}>"""), "")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace(Regex("""\n{3,}"""), "\n\n")
+            .trim()
     }
 
     private fun extractDataBytes(buf: ByteArray, start: Int, end: Int): ByteArray? {

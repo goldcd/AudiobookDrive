@@ -66,6 +66,7 @@ class LibraryRepository(
         const val STATE_JSON_FILENAME = "audiobookdrive_state.json"
         const val LEGACY_CATALOG_JSON_FILENAME = "audiobookdrive_catalog.json"
         const val UNLINKED_LOCAL_JSON_FILENAME = "audiobookdrive_unlinked_local.json"
+        const val CURRENT_CATALOG_SCHEMA_VERSION = 3
 
         fun mergePlayerStates(local: SyncedPlayerState, remote: SyncedPlayerState): SyncedPlayerState {
             val localNorm = local.migratedIfNeeded()
@@ -246,7 +247,8 @@ class LibraryRepository(
                     runCatching {
                         json.decodeFromString<SyncedCatalog>(catFile.readText())
                     }.onSuccess { catalog ->
-                        for (entry in catalog.books.values) {
+                        for (rawEntry in catalog.books.values) {
+                            val entry = sanitizeLoadedCatalogEntry(rawEntry, catalog.schemaVersion)
                             if (!assembled.containsKey(entry.id)) {
                                 assembled[entry.id] = hydrateLocalFiles(
                                     entry.copy(
@@ -318,6 +320,36 @@ class LibraryRepository(
     fun isBookUnlinked(book: AudiobookEntry): Boolean {
         val libId = book.libraryId ?: return true
         return _playerState.value.settings.libraries.none { it.id == libId }
+    }
+
+    private fun sanitizeLoadedCatalogEntry(
+        entry: AudiobookEntry,
+        catalogSchemaVersion: Int
+    ): AudiobookEntry {
+        if (!entry.isMultiTrack && entry.isMetadataLoaded) {
+            if (entry.durationMs <= 0L) {
+                return entry.copy(isMetadataLoaded = false)
+            }
+            if (catalogSchemaVersion < CURRENT_CATALOG_SCHEMA_VERSION) {
+                val fb = M4bMetadataParser.fallbackFromFileName(entry.fileName)
+                val fbTitle = fb.title ?: entry.fileName
+                val fbAuthor = fb.author ?: "Unknown Author"
+                val curTitle = entry.baseTitle.ifBlank { entry.title }
+                val curAuthor = entry.baseAuthor.ifBlank { entry.author }
+                if (curTitle == fbTitle && curAuthor == fbAuthor) {
+                    // Heal v1.3.0-v1.3.2 entries where placeholder baseTitle/baseAuthor
+                    // masked the parsed embedded M4B title and author.
+                    return entry.copy(
+                        title = fbTitle,
+                        author = fbAuthor,
+                        baseTitle = "",
+                        baseAuthor = "",
+                        isMetadataLoaded = false
+                    )
+                }
+            }
+        }
+        return entry
     }
 
     private fun projectEntry(entry: AudiobookEntry): AudiobookEntry {
@@ -538,7 +570,7 @@ class LibraryRepository(
         entries: List<AudiobookEntry>
     ): String {
         val catalog = SyncedCatalog(
-            schemaVersion = 2,
+            schemaVersion = CURRENT_CATALOG_SCHEMA_VERSION,
             libraryId = library.id,
             folderId = library.remoteFolderId,
             updatedAtEpochMs = System.currentTimeMillis(),
@@ -901,7 +933,8 @@ class LibraryRepository(
                         runCatching {
                             json.decodeFromString<SyncedCatalog>(localCatFile.readText())
                         }.onSuccess { cat ->
-                            for ((id, entry) in cat.books) {
+                            for ((id, rawEntry) in cat.books) {
+                                val entry = sanitizeLoadedCatalogEntry(rawEntry, cat.schemaVersion)
                                 if (cachedForMount[id]?.isMetadataLoaded != true) {
                                     cachedForMount[id] = entry
                                 }
@@ -913,7 +946,8 @@ class LibraryRepository(
                         runCatching {
                             json.decodeFromString<SyncedCatalog>(remoteCatRaw)
                         }.onSuccess { remoteCat ->
-                            for ((id, entry) in remoteCat.books) {
+                            for ((id, rawEntry) in remoteCat.books) {
+                                val entry = sanitizeLoadedCatalogEntry(rawEntry, remoteCat.schemaVersion)
                                 if (cachedForMount[id]?.isMetadataLoaded != true) {
                                     cachedForMount[id] = entry
                                 }
@@ -1031,6 +1065,7 @@ class LibraryRepository(
                                                 )
                                             )
                                         } else {
+                                            var probeSucceeded = false
                                             var hadEmbeddedTitleAndAuthor = false
                                             val rawParsed: ParsedM4bMetadata = runCatching {
                                                 val localFile = item.localFilePath?.let(::File)?.takeIf { it.exists() }
@@ -1043,6 +1078,7 @@ class LibraryRepository(
                                                     )
                                                 }
                                                 val res = M4bMetadataParser.parse(rangeSource, item.fileName)
+                                                probeSucceeded = res.durationMs > 0L || res.chapters.isNotEmpty()
                                                 val fb = M4bMetadataParser.fallbackFromFileName(item.fileName)
                                                 hadEmbeddedTitleAndAuthor =
                                                     !res.title.isNullOrBlank() &&
@@ -1062,19 +1098,25 @@ class LibraryRepository(
                                                 driveClient = driveClient
                                             )
 
+                                            val resolvedTitle = parsed.title ?: item.title
+                                            val resolvedAuthor = parsed.author ?: item.author
+                                            val resolvedNarrator = parsed.narrator.orEmpty()
                                             val (coverFile, thumbB64) = cacheCoverArt(item.id, parsed.coverBytes)
                                             val classifiedM4b = MultiFormatBookFacade.classifyParsedM4bEntry(
                                                 entry = item.copy(
-                                                    title = parsed.title ?: item.title,
-                                                    author = parsed.author ?: item.author,
-                                                    narrator = parsed.narrator.orEmpty(),
+                                                    title = resolvedTitle,
+                                                    author = resolvedAuthor,
+                                                    narrator = resolvedNarrator,
+                                                    baseTitle = resolvedTitle,
+                                                    baseAuthor = resolvedAuthor,
+                                                    baseNarrator = resolvedNarrator,
                                                     description = parsed.description.orEmpty(),
                                                     durationMs = parsed.durationMs,
                                                     chapters = parsed.chapters,
                                                     embeddedChapters = parsed.chapters,
                                                     coverCacheFileName = coverFile ?: item.coverCacheFileName,
                                                     coverBase64Thumb = thumbB64 ?: item.coverBase64Thumb,
-                                                    isMetadataLoaded = true
+                                                    isMetadataLoaded = probeSucceeded
                                                 ),
                                                 hadEmbeddedTitleAndAuthor = hadEmbeddedTitleAndAuthor
                                             )
@@ -1201,11 +1243,17 @@ class LibraryRepository(
                         if (!book.isMetadataLoaded || book.durationMs <= 0L || needsFullCover) {
                             val parsed = M4bMetadataParser.parse(FileByteRangeSource(destFile), book.fileName)
                             val (coverFile, thumbB64) = cacheCoverArt(book.id, parsed.coverBytes)
+                            val newTitle = parsed.title ?: book.title
+                            val newAuthor = parsed.author ?: book.author
+                            val newNarrator = parsed.narrator ?: book.narrator
                             projectEntry(
                                 book.copy(
-                                    title = parsed.title ?: book.title,
-                                    author = parsed.author ?: book.author,
-                                    narrator = parsed.narrator ?: book.narrator,
+                                    title = newTitle,
+                                    author = newAuthor,
+                                    narrator = newNarrator,
+                                    baseTitle = newTitle,
+                                    baseAuthor = newAuthor,
+                                    baseNarrator = newNarrator,
                                     description = parsed.description ?: book.description,
                                     durationMs = if (parsed.durationMs > 0) parsed.durationMs else book.durationMs,
                                     chapters = parsed.chapters.ifEmpty { book.chapters },

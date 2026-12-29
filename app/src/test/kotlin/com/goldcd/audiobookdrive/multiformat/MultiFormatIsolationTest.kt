@@ -426,6 +426,54 @@ class MultiFormatIsolationTest {
             assertTrue(hpParsed.description!!.contains("Boston snowstorm"))
             assertTrue(!hpParsed.description!!.contains("<b>"))
         }
+
+        // Regression test for Layla Frost - Broken and all 8 M4Bs through the placeholder -> classify -> project pipeline
+        for (m4bNode in clustered.standaloneM4bFiles) {
+            val fb = M4bMetadataParser.fallbackFromFileName(m4bNode.name)
+            // 1. Simulate Step 2A unindexed placeholder projected via applyOverridesAndChapters
+            val placeholder = MultiFormatBookFacade.applyOverridesAndChapters(
+                rawEntry = AudiobookEntry(
+                    id = m4bNode.id,
+                    fileName = m4bNode.name,
+                    relativePath = m4bNode.relativePath,
+                    title = fb.title ?: m4bNode.name,
+                    author = fb.author ?: "Unknown Author",
+                    sizeBytes = m4bNode.sizeBytes,
+                    isMetadataLoaded = false
+                ),
+                overrides = emptyMap(),
+                generatedChapterMinutes = 30
+            )
+            // 2. Parse actual M4B tags and classify + re-project
+            val parsedM4b = M4bMetadataParser.parse(FileByteRangeSource(File(m4bNode.id)), m4bNode.name)
+            val hadEmbedded = !parsedM4b.title.isNullOrBlank() &&
+                !parsedM4b.author.isNullOrBlank() &&
+                !parsedM4b.author.equals("Unknown Author", ignoreCase = true)
+            val classified = MultiFormatBookFacade.classifyParsedM4bEntry(
+                entry = placeholder.copy(
+                    title = parsedM4b.title ?: placeholder.title,
+                    author = parsedM4b.author ?: placeholder.author,
+                    narrator = parsedM4b.narrator.orEmpty(),
+                    description = parsedM4b.description.orEmpty(),
+                    durationMs = parsedM4b.durationMs,
+                    chapters = parsedM4b.chapters,
+                    embeddedChapters = parsedM4b.chapters,
+                    isMetadataLoaded = true
+                ),
+                hadEmbeddedTitleAndAuthor = hadEmbedded
+            )
+            val projected = MultiFormatBookFacade.applyOverridesAndChapters(
+                rawEntry = classified,
+                overrides = emptyMap(),
+                generatedChapterMinutes = 30
+            )
+            assertTrue("Expected positive duration for ${m4bNode.name}", projected.durationMs > 60_000L)
+            if (m4bNode.name.contains("Broken")) {
+                assertEquals("Broken - The Four, Book 3", projected.title)
+                assertTrue(projected.author.contains("Layla Frost"))
+                assertTrue(!projected.description.contains("<p>"))
+            }
+        }
     }
 
     @Test

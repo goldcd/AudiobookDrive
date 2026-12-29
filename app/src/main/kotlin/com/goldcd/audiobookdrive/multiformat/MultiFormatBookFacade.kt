@@ -102,9 +102,9 @@ object MultiFormatBookFacade {
         }
         return entry.copy(
             embeddedChapters = embChaps,
-            baseTitle = entry.baseTitle.ifBlank { entry.title },
-            baseAuthor = entry.baseAuthor.ifBlank { entry.author },
-            baseNarrator = entry.baseNarrator.ifEmpty { entry.narrator },
+            baseTitle = entry.title,
+            baseAuthor = entry.author,
+            baseNarrator = entry.narrator,
             baseMetadataStatus = baseStatus,
             defaultChapterMode = defaultMode,
             metadataStatus = baseStatus,

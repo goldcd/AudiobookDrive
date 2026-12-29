@@ -434,18 +434,31 @@ class GoogleDriveClient(private val authManager: GoogleAuthManager) {
                 if (offset < 0 || offset >= totalSize || length <= 0) return ByteArray(0)
                 val endInclusive = (offset + length - 1L).coerceAtMost(totalSize - 1L)
                 val url = "$DRIVE_API_BASE/files/$fileId?alt=media&supportsAllDrives=true"
-                return executeAuthed { token ->
-                    Request.Builder()
-                        .url(url)
-                        .header("Authorization", "Bearer $token")
-                        .header("Range", "bytes=$offset-$endInclusive")
-                        .get()
-                        .build()
-                }.use { resp ->
-                    if (!resp.isSuccessful && resp.code != 206) {
-                        throw IOException("Range read failed (${resp.code}) for $fileId")
+                var attempt = 0
+                val maxAttempts = 3
+                while (true) {
+                    coroutineContext.ensureActive()
+                    try {
+                        return executeAuthed { token ->
+                            Request.Builder()
+                                .url(url)
+                                .header("Authorization", "Bearer $token")
+                                .header("Range", "bytes=$offset-$endInclusive")
+                                .get()
+                                .build()
+                        }.use { resp ->
+                            if (!resp.isSuccessful && resp.code != 206) {
+                                throw IOException("Range read failed (${resp.code}) for $fileId")
+                            }
+                            resp.body?.bytes() ?: ByteArray(0)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        attempt++
+                        if (attempt >= maxAttempts) throw e
+                        delay(500L * attempt)
                     }
-                    resp.body?.bytes() ?: ByteArray(0)
                 }
             }
         }
