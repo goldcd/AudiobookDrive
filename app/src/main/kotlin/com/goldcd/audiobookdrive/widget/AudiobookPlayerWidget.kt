@@ -6,16 +6,21 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
 import android.os.Bundle
 import android.os.PowerManager
 import android.util.Log
 import android.util.LruCache
+import android.widget.RemoteViews
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.ColorFilter
@@ -24,11 +29,13 @@ import androidx.glance.GlanceModifier
 import androidx.glance.GlanceTheme
 import androidx.glance.Image
 import androidx.glance.ImageProvider
+import androidx.glance.LocalContext
 import androidx.glance.LocalSize
 import androidx.glance.action.ActionParameters
 import androidx.glance.action.actionParametersOf
 import androidx.glance.action.actionStartActivity
 import androidx.glance.action.clickable
+import androidx.glance.appwidget.AndroidRemoteViews
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
 import androidx.glance.appwidget.LinearProgressIndicator
@@ -135,9 +142,38 @@ private data class WidgetDisplayData(
 class AudiobookPlayerWidget : GlanceAppWidget() {
 
     companion object {
-        private val SIZE_COMPACT_2X1 = DpSize(110.dp, 56.dp)
-        private val SIZE_WIDE_4X1 = DpSize(240.dp, 56.dp)
-        private val SIZE_EXPANDED_4X2 = DpSize(240.dp, 130.dp)
+        // Responsive (width x height) matrix covering:
+        // - 2x1 compact widgets on short/landscape (50dp+) and standard/tall (72dp+) rows
+        // - 3x1 or heavily display-zoomed (<245dp wide) wide widgets without cramping text
+        // - 4x1 standard wide widgets across ultra-short (50-73dp), medium 5x6 (74-95dp), and roomy 4x5 (96-144dp) grids
+        // - 3x2 / 4x2 expanded multi-row transport cards (145dp+)
+        private val SIZE_2X1_SHORT = DpSize(110.dp, 50.dp)
+        private val SIZE_2X1_REGULAR = DpSize(110.dp, 72.dp)
+        private val SIZE_NARROW_WIDE_SHORT = DpSize(195.dp, 50.dp)
+        private val SIZE_NARROW_WIDE_MEDIUM = DpSize(195.dp, 74.dp)
+        private val SIZE_NARROW_WIDE_EXPANDED = DpSize(195.dp, 145.dp)
+        private val SIZE_WIDE_SHORT = DpSize(245.dp, 50.dp)
+        private val SIZE_WIDE_MEDIUM = DpSize(245.dp, 74.dp)
+        private val SIZE_WIDE_ROOMY = DpSize(245.dp, 96.dp)
+        private val SIZE_WIDE_EXPANDED = DpSize(245.dp, 145.dp)
+
+        internal fun sanitizeSingleLine(raw: String, fallback: String = ""): String {
+            val cleaned = raw.replace(Regex("\\s+"), " ").trim()
+            return cleaned.ifEmpty { fallback }
+        }
+
+        internal fun computeCappedWidgetSp(
+            baseSp: Float,
+            systemFontScale: Float,
+            maxEffectiveScale: Float = 1.08f
+        ): Float {
+            val safeScale = systemFontScale.coerceAtLeast(0.85f)
+            return if (safeScale <= maxEffectiveScale) {
+                baseSp
+            } else {
+                (baseSp * maxEffectiveScale) / safeScale
+            }
+        }
 
         // Audiobook Drive Day/Night widget palette matching Theme.kt
         private val SurfaceBg = ColorProvider(day = Color(0xFFFAF8F5), night = Color(0xFF161D26))
@@ -157,7 +193,17 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
     }
 
     override val sizeMode: SizeMode = SizeMode.Responsive(
-        setOf(SIZE_COMPACT_2X1, SIZE_WIDE_4X1, SIZE_EXPANDED_4X2)
+        setOf(
+            SIZE_2X1_SHORT,
+            SIZE_2X1_REGULAR,
+            SIZE_NARROW_WIDE_SHORT,
+            SIZE_NARROW_WIDE_MEDIUM,
+            SIZE_NARROW_WIDE_EXPANDED,
+            SIZE_WIDE_SHORT,
+            SIZE_WIDE_MEDIUM,
+            SIZE_WIDE_ROOMY,
+            SIZE_WIDE_EXPANDED
+        )
     )
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
@@ -217,11 +263,13 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
         val frac = if (durMs > 0) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
         val pct = (frac * 100f).roundToInt().coerceIn(0, 100)
 
+        val cleanTitle = sanitizeSingleLine(activeBook.title, "Untitled Audiobook")
+        val cleanAuthor = sanitizeSingleLine(activeBook.author, "Unknown Author")
         val chapter = activeBook.chapterAt(posMs)
         val chapterText = if (chapter != null && activeBook.chapters.size > 1) {
-            chapter.title
+            sanitizeSingleLine(chapter.title, "Chapter ${chapter.index + 1}")
         } else {
-            activeBook.author
+            cleanAuthor
         }
         val posCompact = if (durMs > 0) {
             "${Formatters.formatHumanDurationShort(posMs)} / ${Formatters.formatHumanDurationShort(durMs)} • $pct%"
@@ -235,12 +283,13 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
         }
 
         val coverFile = repo.getCoverFile(activeBook)
-        val coverBmp = getOrDecodeCachedCoverBitmap(coverFile, targetPx = 176)
+        // Center-cropped 128x128 RGB_565 bitmap (~32 KB) keeps multi-bucket RemoteViews IPC tiny and undistorted
+        val coverBmp = getOrDecodeCachedCoverBitmap(coverFile, targetPx = 128)
 
         return WidgetDisplayData(
             hasBook = true,
-            title = activeBook.title,
-            author = activeBook.author,
+            title = cleanTitle,
+            author = cleanAuthor,
             chapterLine = chapterText,
             positionLineCompact = posCompact,
             positionLineExpanded = posExpanded,
@@ -255,22 +304,38 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
 
     private fun getOrDecodeCachedCoverBitmap(file: File?, targetPx: Int): Bitmap? {
         if (file == null || !file.exists() || file.length() <= 0L) return null
-        val cacheKey = "${file.absolutePath}:${file.lastModified()}:$targetPx"
+        val cacheKey = "${file.absolutePath}:${file.lastModified()}:$targetPx:565"
         synchronized(coverBitmapCache) {
             coverBitmapCache.get(cacheKey)?.let { if (!it.isRecycled) return it }
         }
         val decoded = runCatching {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
             var sampleSize = 1
-            while (bounds.outWidth / sampleSize > targetPx * 2 && bounds.outHeight / sampleSize > targetPx * 2) {
+            val minSide = minOf(bounds.outWidth, bounds.outHeight)
+            while (minSide / (sampleSize * 2) >= targetPx) {
                 sampleSize *= 2
             }
             val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
             val raw = BitmapFactory.decodeFile(file.absolutePath, decodeOpts) ?: return null
-            val scaled = Bitmap.createScaledBitmap(raw, targetPx, targetPx, true)
-            if (scaled !== raw) raw.recycle()
-            scaled
+
+            // Center-crop rectangular covers (e.g. tall MP3 sidecar jackets) onto an opaque RGB_565 square
+            val cropSide = minOf(raw.width, raw.height)
+            val srcLeft = (raw.width - cropSide) / 2
+            val srcTop = (raw.height - cropSide) / 2
+            val out = Bitmap.createBitmap(targetPx, targetPx, Bitmap.Config.RGB_565)
+            val canvas = Canvas(out)
+            canvas.drawColor(0xFF1E3A5F.toInt())
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+            canvas.drawBitmap(
+                raw,
+                Rect(srcLeft, srcTop, srcLeft + cropSide, srcTop + cropSide),
+                Rect(0, 0, targetPx, targetPx),
+                paint
+            )
+            raw.recycle()
+            out
         }.getOrNull() ?: return null
 
         synchronized(coverBitmapCache) {
@@ -280,10 +345,19 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
     }
 
     @Composable
+    private fun widgetCappedSp(baseSp: Float, maxEffectiveScale: Float = 1.08f): TextUnit {
+        val rawScale = LocalContext.current.resources.configuration.fontScale
+        return computeCappedWidgetSp(baseSp, rawScale, maxEffectiveScale).sp
+    }
+
+    @Composable
     private fun WidgetRootContent(data: WidgetDisplayData) {
         val size = LocalSize.current
-        val isWide = size.width >= 220.dp
-        val isTall = size.height >= 120.dp
+        val isWide = size.width >= 195.dp
+        val isFullWide = size.width >= 245.dp
+        val isTall = size.height >= 140.dp
+        val isShort = size.height < 72.dp
+        val isRoomySingleRow = size.height >= 95.dp
 
         Box(
             modifier = GlanceModifier
@@ -293,29 +367,36 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                 .clickable(actionStartActivity<MainActivity>())
         ) {
             if (!data.hasBook) {
-                EmptyWidgetView(isWide = isWide)
+                EmptyWidgetView(isWide = isWide, isShort = isShort)
             } else {
                 when {
-                    isWide && isTall -> Expanded4x2View(data)
-                    isWide -> Wide4x1View(data)
-                    else -> Compact2x1View(data)
+                    isWide && isTall -> Expanded4x2View(data = data, showChapterButtons = isFullWide)
+                    isWide -> Wide4x1View(
+                        data = data,
+                        isShort = isShort,
+                        isRoomy = isRoomySingleRow,
+                        showRewind = isFullWide
+                    )
+                    else -> Compact2x1View(data = data, isShort = isShort)
                 }
             }
         }
     }
 
     @Composable
-    private fun EmptyWidgetView(isWide: Boolean) {
+    private fun EmptyWidgetView(isWide: Boolean, isShort: Boolean) {
+        val iconBoxDp = if (isShort) 36 else 44
+        val iconDp = if (isShort) 20 else 24
         Row(
             modifier = GlanceModifier
                 .fillMaxSize()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 12.dp, vertical = if (isShort) 4.dp else 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
                 modifier = GlanceModifier
-                    .size(44.dp)
-                    .cornerRadius(14.dp)
+                    .size(iconBoxDp.dp)
+                    .cornerRadius(if (isShort) 11.dp else 14.dp)
                     .background(CoverFallbackBg),
                 contentAlignment = Alignment.Center
             ) {
@@ -323,7 +404,7 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                     provider = ImageProvider(R.drawable.ic_widget_headphones),
                     contentDescription = "Audiobook Drive",
                     colorFilter = ColorFilter.tint(CoverFallbackFg),
-                    modifier = GlanceModifier.size(24.dp)
+                    modifier = GlanceModifier.size(iconDp.dp)
                 )
             }
             Spacer(modifier = GlanceModifier.width(10.dp))
@@ -333,7 +414,7 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                     maxLines = 1,
                     style = TextStyle(
                         color = TitleText,
-                        fontSize = 13.sp,
+                        fontSize = widgetCappedSp(13f),
                         fontWeight = FontWeight.Bold
                     )
                 )
@@ -341,7 +422,7 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                     Text(
                         text = "Tap to download a book for offline play",
                         maxLines = 1,
-                        style = TextStyle(color = SubText, fontSize = 11.sp)
+                        style = TextStyle(color = SubText, fontSize = widgetCappedSp(11f))
                     )
                 }
             }
@@ -349,61 +430,155 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
     }
 
     @Composable
-    private fun Compact2x1View(data: WidgetDisplayData) {
+    private fun Compact2x1View(data: WidgetDisplayData, isShort: Boolean) {
+        val coverDp = if (isShort) 42 else 52
+        val btnWidthDp = if (isShort) 44 else 50
+        val btnHeightDp = if (isShort) 42 else 52
+        val cornerDp = if (isShort) 13 else 15
+        val iconDp = if (isShort) 22 else 25
+        val hPad = if (isShort) 8.dp else 10.dp
+        val vPad = if (isShort) 4.dp else 6.dp
+
         Row(
             modifier = GlanceModifier
                 .fillMaxSize()
-                .padding(horizontal = 8.dp, vertical = 5.dp),
+                .padding(horizontal = hPad, vertical = vPad),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            CoverThumbnailBox(bitmap = data.coverBitmap, sizeDp = 52)
+            CoverThumbnailBox(bitmap = data.coverBitmap, sizeDp = coverDp, cornerDp = cornerDp)
             Spacer(modifier = GlanceModifier.defaultWeight())
             PlayPauseButton(
                 isPlaying = data.isPlaying,
-                widthDp = 52,
-                fillHeight = true,
-                verticalInsetDp = 4,
-                cornerDp = 16,
-                iconSizeDp = 25
+                widthDp = btnWidthDp,
+                heightDp = btnHeightDp,
+                cornerDp = cornerDp,
+                iconSizeDp = iconDp
             )
         }
     }
 
     @Composable
-    private fun Wide4x1View(data: WidgetDisplayData) {
+    private fun Wide4x1View(
+        data: WidgetDisplayData,
+        isShort: Boolean,
+        isRoomy: Boolean,
+        showRewind: Boolean
+    ) {
+        val startPad = when {
+            isRoomy -> 14.dp
+            isShort -> 10.dp
+            else -> 12.dp
+        }
+        val endPad = when {
+            isRoomy -> 12.dp
+            isShort -> 8.dp
+            else -> 10.dp
+        }
+        val vertPad = when {
+            isRoomy -> 6.dp
+            isShort -> 3.dp
+            else -> 4.dp
+        }
+        val titleLayoutRes = when {
+            isRoomy -> R.layout.widget_autosize_title
+            isShort -> R.layout.widget_autosize_title_compact
+            else -> R.layout.widget_autosize_title_medium
+        }
+        val titleHeightDp = when {
+            isRoomy -> 24
+            isShort -> 16
+            else -> 20
+        }
+        val titleGapDp = when {
+            isRoomy -> 4.dp
+            isShort -> 1.dp
+            else -> 3.dp
+        }
+        val coverDp = when {
+            isRoomy -> 44
+            isShort -> 30
+            else -> 38
+        }
+        val coverCornerDp = when {
+            isRoomy -> 13
+            isShort -> 9
+            else -> 11
+        }
+        val chapterSp = when {
+            isRoomy -> 12.5f
+            isShort -> 10.5f
+            else -> 11.5f
+        }
+        val posSp = when {
+            isRoomy -> 11.5f
+            isShort -> 9.5f
+            else -> 10.5f
+        }
+        val fontCap = if (isShort) 1.04f else 1.08f
+        val rewindDp = when {
+            isRoomy -> 40
+            isShort -> 30
+            else -> 36
+        }
+        val rewindCornerDp = when {
+            isRoomy -> 13
+            isShort -> 10
+            else -> 11
+        }
+        val rewindIconDp = if (isShort) 15 else 18
+        val playWidthDp = when {
+            isRoomy -> 54
+            isShort -> 44
+            else -> 50
+        }
+        val playHeightDp = when {
+            isRoomy -> 72
+            isShort -> 44
+            else -> 58
+        }
+        val playCornerDp = when {
+            isRoomy -> 18
+            isShort -> 14
+            else -> 16
+        }
+        val playIconDp = when {
+            isRoomy -> 25
+            isShort -> 21
+            else -> 23
+        }
+
         Row(
             modifier = GlanceModifier
                 .fillMaxSize()
-                .padding(start = 10.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                .padding(start = startPad, end = endPad, top = vertPad, bottom = vertPad),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(
                 modifier = GlanceModifier.defaultWeight()
             ) {
-                Text(
-                    text = data.title,
-                    maxLines = 1,
-                    modifier = GlanceModifier.fillMaxWidth(),
-                    style = TextStyle(
-                        color = TitleText,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                AutoSizeTitleText(
+                    title = data.title,
+                    heightDp = titleHeightDp,
+                    layoutRes = titleLayoutRes
                 )
-                Spacer(modifier = GlanceModifier.height(3.dp))
+                Spacer(modifier = GlanceModifier.height(titleGapDp))
                 Row(
                     modifier = GlanceModifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    CoverThumbnailBox(bitmap = data.coverBitmap, sizeDp = 42, cornerDp = 12)
-                    Spacer(modifier = GlanceModifier.width(9.dp))
+                    CoverThumbnailBox(
+                        bitmap = data.coverBitmap,
+                        sizeDp = coverDp,
+                        cornerDp = coverCornerDp
+                    )
+                    Spacer(modifier = GlanceModifier.width(if (isShort) 8.dp else 10.dp))
                     Column(modifier = GlanceModifier.defaultWeight()) {
                         Text(
                             text = data.chapterLine,
                             maxLines = 1,
                             style = TextStyle(
                                 color = SubText,
-                                fontSize = 11.5.sp,
+                                fontSize = widgetCappedSp(chapterSp, fontCap),
                                 fontWeight = FontWeight.Medium
                             )
                         )
@@ -412,58 +587,54 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                             maxLines = 1,
                             style = TextStyle(
                                 color = MutedText,
-                                fontSize = 11.sp
+                                fontSize = widgetCappedSp(posSp, fontCap)
                             )
                         )
                     }
-                    Spacer(modifier = GlanceModifier.width(6.dp))
-                    SecondaryCommandButton(
-                        iconRes = R.drawable.ic_widget_replay,
-                        contentDesc = "Rewind ${data.skipBackSec}s",
-                        command = PlaybackService.CMD_SKIP_BACK,
-                        widthDp = 38,
-                        heightDp = 38,
-                        cornerDp = 12,
-                        iconSizeDp = 18
-                    )
+                    if (showRewind) {
+                        Spacer(modifier = GlanceModifier.width(if (isShort) 6.dp else 8.dp))
+                        SecondaryCommandButton(
+                            iconRes = R.drawable.ic_widget_replay,
+                            contentDesc = "Rewind ${data.skipBackSec}s",
+                            command = PlaybackService.CMD_SKIP_BACK,
+                            widthDp = rewindDp,
+                            heightDp = rewindDp,
+                            cornerDp = rewindCornerDp,
+                            iconSizeDp = rewindIconDp
+                        )
+                    }
                 }
             }
-            Spacer(modifier = GlanceModifier.width(8.dp))
+            Spacer(modifier = GlanceModifier.width(if (isRoomy) 10.dp else 8.dp))
             PlayPauseButton(
                 isPlaying = data.isPlaying,
-                widthDp = 52,
-                fillHeight = true,
-                verticalInsetDp = 5,
-                cornerDp = 16,
-                iconSizeDp = 26
+                widthDp = playWidthDp,
+                heightDp = playHeightDp,
+                cornerDp = playCornerDp,
+                iconSizeDp = playIconDp
             )
         }
     }
 
     @Composable
-    private fun Expanded4x2View(data: WidgetDisplayData) {
+    private fun Expanded4x2View(data: WidgetDisplayData, showChapterButtons: Boolean) {
         Column(
             modifier = GlanceModifier
                 .fillMaxSize()
                 .padding(12.dp)
         ) {
-            Text(
-                text = data.title,
-                maxLines = 1,
-                modifier = GlanceModifier.fillMaxWidth(),
-                style = TextStyle(
-                    color = TitleText,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold
-                )
+            AutoSizeTitleText(
+                title = data.title,
+                heightDp = 24,
+                layoutRes = R.layout.widget_autosize_title
             )
-            Spacer(modifier = GlanceModifier.height(6.dp))
+            Spacer(modifier = GlanceModifier.height(5.dp))
 
             Row(
                 modifier = GlanceModifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                CoverThumbnailBox(bitmap = data.coverBitmap, sizeDp = 48, cornerDp = 14)
+                CoverThumbnailBox(bitmap = data.coverBitmap, sizeDp = 46, cornerDp = 14)
                 Spacer(modifier = GlanceModifier.width(12.dp))
                 Column(modifier = GlanceModifier.defaultWeight()) {
                     Text(
@@ -471,7 +642,7 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                         maxLines = 1,
                         style = TextStyle(
                             color = SubText,
-                            fontSize = 12.sp,
+                            fontSize = widgetCappedSp(12f),
                             fontWeight = FontWeight.Medium
                         )
                     )
@@ -481,7 +652,7 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                         maxLines = 1,
                         style = TextStyle(
                             color = MutedText,
-                            fontSize = 11.5.sp
+                            fontSize = widgetCappedSp(11.5f)
                         )
                     )
                     Spacer(modifier = GlanceModifier.height(5.dp))
@@ -503,15 +674,17 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                 modifier = GlanceModifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                SecondaryCommandButton(
-                    iconRes = R.drawable.ic_widget_skip_prev,
-                    contentDesc = "Previous Chapter",
-                    command = PlaybackService.CMD_PREV_CHAPTER,
-                    modifier = GlanceModifier.defaultWeight(),
-                    heightDp = 38,
-                    cornerDp = 13
-                )
-                Spacer(modifier = GlanceModifier.width(6.dp))
+                if (showChapterButtons) {
+                    SecondaryCommandButton(
+                        iconRes = R.drawable.ic_widget_skip_prev,
+                        contentDesc = "Previous Chapter",
+                        command = PlaybackService.CMD_PREV_CHAPTER,
+                        modifier = GlanceModifier.defaultWeight(),
+                        heightDp = 38,
+                        cornerDp = 13
+                    )
+                    Spacer(modifier = GlanceModifier.width(6.dp))
+                }
                 SecondaryCommandButton(
                     iconRes = R.drawable.ic_widget_replay,
                     contentDesc = "Rewind ${data.skipBackSec}s",
@@ -536,16 +709,41 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                     heightDp = 38,
                     cornerDp = 13
                 )
-                Spacer(modifier = GlanceModifier.width(6.dp))
-                SecondaryCommandButton(
-                    iconRes = R.drawable.ic_widget_skip_next,
-                    contentDesc = "Next Chapter",
-                    command = PlaybackService.CMD_NEXT_CHAPTER,
-                    modifier = GlanceModifier.defaultWeight(),
-                    heightDp = 38,
-                    cornerDp = 13
-                )
+                if (showChapterButtons) {
+                    Spacer(modifier = GlanceModifier.width(6.dp))
+                    SecondaryCommandButton(
+                        iconRes = R.drawable.ic_widget_skip_next,
+                        contentDesc = "Next Chapter",
+                        command = PlaybackService.CMD_NEXT_CHAPTER,
+                        modifier = GlanceModifier.defaultWeight(),
+                        heightDp = 38,
+                        cornerDp = 13
+                    )
+                }
             }
+        }
+    }
+
+    @Composable
+    private fun AutoSizeTitleText(
+        title: String,
+        heightDp: Int,
+        layoutRes: Int = R.layout.widget_autosize_title
+    ) {
+        val context = LocalContext.current
+        val rv = RemoteViews(context.packageName, layoutRes).apply {
+            setTextViewText(R.id.widget_title_text, title)
+        }
+        Box(
+            modifier = GlanceModifier
+                .fillMaxWidth()
+                .height(heightDp.dp)
+                .clickable(actionStartActivity<MainActivity>())
+        ) {
+            AndroidRemoteViews(
+                remoteViews = rv,
+                modifier = GlanceModifier.fillMaxSize()
+            )
         }
     }
 

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_title_text"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:autoSizeMaxTextSize="15.5dp"
+    android:autoSizeMinTextSize="11.5dp"
+    android:autoSizeStepGranularity="0.5dp"
+    android:autoSizeTextType="uniform"
+    android:ellipsize="end"
+    android:fontFamily="sans-serif"
+    android:gravity="center_vertical|start"
+    android:includeFontPadding="false"
+    android:maxLines="1"
+    android:textColor="@color/widget_title_text"
+    android:textSize="15.5dp"
+    android:textStyle="bold" />
