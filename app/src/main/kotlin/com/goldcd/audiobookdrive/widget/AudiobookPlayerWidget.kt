@@ -116,7 +116,9 @@ private data class WidgetDisplayData(
     val hasBook: Boolean,
     val title: String = "",
     val author: String = "",
-    val chapterSubtitle: String = "",
+    val chapterLine: String = "",
+    val positionLineCompact: String = "",
+    val positionLineExpanded: String = "",
     val isPlaying: Boolean = false,
     val progressFraction: Float = 0f,
     val progressPercent: Int = 0,
@@ -139,7 +141,8 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
         // Audiobook Drive Day/Night widget palette matching Theme.kt
         private val SurfaceBg = ColorProvider(day = Color(0xFFFAF8F5), night = Color(0xFF161D26))
         private val TitleText = ColorProvider(day = Color(0xFF181C20), night = Color(0xFFE3E7ED))
-        private val SubText = ColorProvider(day = Color(0xFF44484E), night = Color(0xFFC1C7D0))
+        private val SubText = ColorProvider(day = Color(0xFF374151), night = Color(0xFFC1C7D0))
+        private val MutedText = ColorProvider(day = Color(0xFF5B626A), night = Color(0xFF98A2B3))
         private val PlayBtnBg = ColorProvider(day = Color(0xFF1E3A5F), night = Color(0xFF8CC0FF))
         private val PlayBtnFg = ColorProvider(day = Color(0xFFFFFFFF), night = Color(0xFF00315C))
         private val SecBtnBg = ColorProvider(day = Color(0xFFEDEAE4), night = Color(0xFF222B38))
@@ -214,15 +217,20 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
         val pct = (frac * 100f).roundToInt().coerceIn(0, 100)
 
         val chapter = activeBook.chapterAt(posMs)
-        val timePart = if (durMs > 0) {
-            "${Formatters.formatHumanDurationShort(posMs)} / ${Formatters.formatHumanDurationShort(durMs)}"
+        val chapterText = if (chapter != null && activeBook.chapters.size > 1) {
+            chapter.title
+        } else {
+            activeBook.author
+        }
+        val posCompact = if (durMs > 0) {
+            "${Formatters.formatHumanDurationShort(posMs)} / ${Formatters.formatHumanDurationShort(durMs)} • $pct%"
         } else {
             "$pct%"
         }
-        val subtitle = if (chapter != null && activeBook.chapters.size > 1) {
-            "${chapter.title} • $timePart"
+        val posExpanded = if (durMs > 0) {
+            "${Formatters.formatHumanDurationShort(posMs)} / ${Formatters.formatHumanDurationShort(durMs)} ($pct%)"
         } else {
-            "${activeBook.author} • $timePart"
+            "$pct%"
         }
 
         val coverFile = repo.getCoverFile(activeBook)
@@ -232,7 +240,9 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
             hasBook = true,
             title = activeBook.title,
             author = activeBook.author,
-            chapterSubtitle = subtitle,
+            chapterLine = chapterText,
+            positionLineCompact = posCompact,
+            positionLineExpanded = posExpanded,
             isPlaying = isPlaying,
             progressFraction = frac,
             progressPercent = pct,
@@ -358,48 +368,67 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
 
     @Composable
     private fun Wide4x1View(data: WidgetDisplayData) {
-        Row(
+        Column(
             modifier = GlanceModifier
                 .fillMaxSize()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                .padding(horizontal = 12.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            CoverThumbnailBox(bitmap = data.coverBitmap, sizeDp = 52)
-            Spacer(modifier = GlanceModifier.width(10.dp))
-            Column(modifier = GlanceModifier.defaultWeight()) {
-                Text(
-                    text = data.title,
-                    maxLines = 1,
-                    style = TextStyle(
-                        color = TitleText,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+            Text(
+                text = data.title,
+                maxLines = 1,
+                modifier = GlanceModifier.fillMaxWidth(),
+                style = TextStyle(
+                    color = TitleText,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
                 )
-                Spacer(modifier = GlanceModifier.height(2.dp))
-                Text(
-                    text = data.chapterSubtitle,
-                    maxLines = 1,
-                    style = TextStyle(
-                        color = SubText,
-                        fontSize = 12.sp
+            )
+            Spacer(modifier = GlanceModifier.height(3.dp))
+            Row(
+                modifier = GlanceModifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CoverThumbnailBox(bitmap = data.coverBitmap, sizeDp = 40, cornerDp = 12)
+                Spacer(modifier = GlanceModifier.width(10.dp))
+                Column(modifier = GlanceModifier.defaultWeight()) {
+                    Text(
+                        text = data.chapterLine,
+                        maxLines = 1,
+                        style = TextStyle(
+                            color = SubText,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
                     )
+                    Text(
+                        text = data.positionLineCompact,
+                        maxLines = 1,
+                        style = TextStyle(
+                            color = MutedText,
+                            fontSize = 11.sp
+                        )
+                    )
+                }
+                Spacer(modifier = GlanceModifier.width(8.dp))
+                SecondaryCommandButton(
+                    iconRes = R.drawable.ic_widget_replay,
+                    contentDesc = "Rewind ${data.skipBackSec}s",
+                    command = PlaybackService.CMD_SKIP_BACK,
+                    widthDp = 38,
+                    heightDp = 38,
+                    cornerDp = 12,
+                    iconSizeDp = 18
+                )
+                Spacer(modifier = GlanceModifier.width(6.dp))
+                PlayPauseButton(
+                    isPlaying = data.isPlaying,
+                    widthDp = 44,
+                    heightDp = 40,
+                    cornerDp = 14,
+                    iconSizeDp = 22
                 )
             }
-            Spacer(modifier = GlanceModifier.width(8.dp))
-            SecondaryCommandButton(
-                iconRes = R.drawable.ic_widget_replay,
-                contentDesc = "Rewind ${data.skipBackSec}s",
-                command = PlaybackService.CMD_SKIP_BACK,
-                widthDp = 42,
-                heightDp = 44
-            )
-            Spacer(modifier = GlanceModifier.width(6.dp))
-            PlayPauseButton(
-                isPlaying = data.isPlaying,
-                widthDp = 48,
-                heightDp = 46
-            )
         }
     }
 
@@ -410,28 +439,44 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                 .fillMaxSize()
                 .padding(12.dp)
         ) {
+            Text(
+                text = data.title,
+                maxLines = 1,
+                modifier = GlanceModifier.fillMaxWidth(),
+                style = TextStyle(
+                    color = TitleText,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            )
+            Spacer(modifier = GlanceModifier.height(6.dp))
+
             Row(
                 modifier = GlanceModifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                CoverThumbnailBox(bitmap = data.coverBitmap, sizeDp = 56)
+                CoverThumbnailBox(bitmap = data.coverBitmap, sizeDp = 48, cornerDp = 14)
                 Spacer(modifier = GlanceModifier.width(12.dp))
                 Column(modifier = GlanceModifier.defaultWeight()) {
                     Text(
-                        text = data.title,
+                        text = data.chapterLine,
                         maxLines = 1,
                         style = TextStyle(
-                            color = TitleText,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold
+                            color = SubText,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
                         )
                     )
+                    Spacer(modifier = GlanceModifier.height(1.dp))
                     Text(
-                        text = data.chapterSubtitle,
+                        text = data.positionLineExpanded,
                         maxLines = 1,
-                        style = TextStyle(color = SubText, fontSize = 12.sp)
+                        style = TextStyle(
+                            color = MutedText,
+                            fontSize = 11.5.sp
+                        )
                     )
-                    Spacer(modifier = GlanceModifier.height(6.dp))
+                    Spacer(modifier = GlanceModifier.height(5.dp))
                     LinearProgressIndicator(
                         progress = data.progressFraction,
                         color = ProgressColor,
@@ -455,7 +500,8 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                     contentDesc = "Previous Chapter",
                     command = PlaybackService.CMD_PREV_CHAPTER,
                     modifier = GlanceModifier.defaultWeight(),
-                    heightDp = 40
+                    heightDp = 38,
+                    cornerDp = 13
                 )
                 Spacer(modifier = GlanceModifier.width(6.dp))
                 SecondaryCommandButton(
@@ -463,13 +509,15 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                     contentDesc = "Rewind ${data.skipBackSec}s",
                     command = PlaybackService.CMD_SKIP_BACK,
                     modifier = GlanceModifier.defaultWeight(),
-                    heightDp = 40
+                    heightDp = 38,
+                    cornerDp = 13
                 )
                 Spacer(modifier = GlanceModifier.width(6.dp))
                 PlayPauseButton(
                     isPlaying = data.isPlaying,
                     widthDp = 64,
-                    heightDp = 42
+                    heightDp = 40,
+                    cornerDp = 15
                 )
                 Spacer(modifier = GlanceModifier.width(6.dp))
                 SecondaryCommandButton(
@@ -477,7 +525,8 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                     contentDesc = "Forward ${data.skipForwardSec}s",
                     command = PlaybackService.CMD_SKIP_FORWARD,
                     modifier = GlanceModifier.defaultWeight(),
-                    heightDp = 40
+                    heightDp = 38,
+                    cornerDp = 13
                 )
                 Spacer(modifier = GlanceModifier.width(6.dp))
                 SecondaryCommandButton(
@@ -485,14 +534,15 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                     contentDesc = "Next Chapter",
                     command = PlaybackService.CMD_NEXT_CHAPTER,
                     modifier = GlanceModifier.defaultWeight(),
-                    heightDp = 40
+                    heightDp = 38,
+                    cornerDp = 13
                 )
             }
         }
     }
 
     @Composable
-    private fun CoverThumbnailBox(bitmap: Bitmap?, sizeDp: Int) {
+    private fun CoverThumbnailBox(bitmap: Bitmap?, sizeDp: Int, cornerDp: Int = 14) {
         if (bitmap != null) {
             Image(
                 provider = ImageProvider(bitmap),
@@ -500,14 +550,14 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                 contentScale = ContentScale.Crop,
                 modifier = GlanceModifier
                     .size(sizeDp.dp)
-                    .cornerRadius(14.dp)
+                    .cornerRadius(cornerDp.dp)
                     .clickable(actionStartActivity<MainActivity>())
             )
         } else {
             Box(
                 modifier = GlanceModifier
                     .size(sizeDp.dp)
-                    .cornerRadius(14.dp)
+                    .cornerRadius(cornerDp.dp)
                     .background(CoverFallbackBg)
                     .clickable(actionStartActivity<MainActivity>()),
                 contentAlignment = Alignment.Center
@@ -516,19 +566,25 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                     provider = ImageProvider(R.drawable.ic_widget_headphones),
                     contentDescription = "Book cover",
                     colorFilter = ColorFilter.tint(CoverFallbackFg),
-                    modifier = GlanceModifier.size(26.dp)
+                    modifier = GlanceModifier.size((sizeDp * 0.5f).dp)
                 )
             }
         }
     }
 
     @Composable
-    private fun PlayPauseButton(isPlaying: Boolean, widthDp: Int, heightDp: Int) {
+    private fun PlayPauseButton(
+        isPlaying: Boolean,
+        widthDp: Int,
+        heightDp: Int,
+        cornerDp: Int = 16,
+        iconSizeDp: Int = 24
+    ) {
         Box(
             modifier = GlanceModifier
                 .width(widthDp.dp)
                 .height(heightDp.dp)
-                .cornerRadius(16.dp)
+                .cornerRadius(cornerDp.dp)
                 .background(PlayBtnBg)
                 .clickable(
                     actionRunCallback<WidgetPlaybackCommandAction>(
@@ -545,7 +601,7 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                 ),
                 contentDescription = if (isPlaying) "Pause" else "Play",
                 colorFilter = ColorFilter.tint(PlayBtnFg),
-                modifier = GlanceModifier.size(24.dp)
+                modifier = GlanceModifier.size(iconSizeDp.dp)
             )
         }
     }
@@ -557,11 +613,13 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
         command: String,
         widthDp: Int = 42,
         heightDp: Int = 42,
+        cornerDp: Int = 14,
+        iconSizeDp: Int = 20,
         modifier: GlanceModifier? = null
     ) {
         val sizedMod = (modifier ?: GlanceModifier.width(widthDp.dp))
             .height(heightDp.dp)
-            .cornerRadius(14.dp)
+            .cornerRadius(cornerDp.dp)
             .background(SecBtnBg)
             .clickable(
                 actionRunCallback<WidgetPlaybackCommandAction>(
@@ -577,7 +635,7 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
                 provider = ImageProvider(iconRes),
                 contentDescription = contentDesc,
                 colorFilter = ColorFilter.tint(SecBtnFg),
-                modifier = GlanceModifier.size(20.dp)
+                modifier = GlanceModifier.size(iconSizeDp.dp)
             )
         }
     }
