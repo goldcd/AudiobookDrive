@@ -353,17 +353,18 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
         Row(
             modifier = GlanceModifier
                 .fillMaxSize()
-                .padding(start = 8.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                .padding(horizontal = 8.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             CoverThumbnailBox(bitmap = data.coverBitmap, sizeDp = 52)
             Spacer(modifier = GlanceModifier.defaultWeight())
             PlayPauseButton(
                 isPlaying = data.isPlaying,
-                widthDp = 54,
+                widthDp = 52,
                 fillHeight = true,
-                cornerDp = 17,
-                iconSizeDp = 26
+                verticalInsetDp = 4,
+                cornerDp = 16,
+                iconSizeDp = 25
             )
         }
     }
@@ -373,7 +374,7 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
         Row(
             modifier = GlanceModifier
                 .fillMaxSize()
-                .padding(start = 10.dp, end = 5.dp, top = 4.dp, bottom = 4.dp),
+                .padding(start = 10.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(
@@ -430,10 +431,11 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
             Spacer(modifier = GlanceModifier.width(8.dp))
             PlayPauseButton(
                 isPlaying = data.isPlaying,
-                widthDp = 54,
+                widthDp = 52,
                 fillHeight = true,
-                cornerDp = 18,
-                iconSizeDp = 28
+                verticalInsetDp = 5,
+                cornerDp = 16,
+                iconSizeDp = 26
             )
         }
     }
@@ -584,9 +586,45 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
         widthDp: Int,
         heightDp: Int = 42,
         fillHeight: Boolean = false,
+        verticalInsetDp: Int = 0,
         cornerDp: Int = 16,
         iconSizeDp: Int = 24
     ) {
+        if (fillHeight && verticalInsetDp > 0) {
+            Box(
+                modifier = GlanceModifier
+                    .width(widthDp.dp)
+                    .fillMaxHeight()
+                    .padding(vertical = verticalInsetDp.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = GlanceModifier
+                        .fillMaxSize()
+                        .cornerRadius(cornerDp.dp)
+                        .background(PlayBtnBg)
+                        .clickable(
+                            actionRunCallback<WidgetPlaybackCommandAction>(
+                                actionParametersOf(
+                                    WidgetPlaybackCommandAction.KEY_COMMAND to PlaybackService.CMD_WIDGET_TOGGLE_PLAY
+                                )
+                            )
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Image(
+                        provider = ImageProvider(
+                            if (isPlaying) R.drawable.ic_widget_pause else R.drawable.ic_widget_play
+                        ),
+                        contentDescription = if (isPlaying) "Pause" else "Play",
+                        colorFilter = ColorFilter.tint(PlayBtnFg),
+                        modifier = GlanceModifier.size(iconSizeDp.dp)
+                    )
+                }
+            }
+            return
+        }
+
         val sizeModifier = if (fillHeight) {
             GlanceModifier.width(widthDp.dp).fillMaxHeight()
         } else {
