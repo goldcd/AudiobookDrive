@@ -46,6 +46,7 @@ import androidx.glance.layout.Column
 import androidx.glance.layout.ContentScale
 import androidx.glance.layout.Row
 import androidx.glance.layout.Spacer
+import androidx.glance.layout.fillMaxHeight
 import androidx.glance.layout.fillMaxSize
 import androidx.glance.layout.fillMaxWidth
 import androidx.glance.layout.height
@@ -352,83 +353,88 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
         Row(
             modifier = GlanceModifier
                 .fillMaxSize()
-                .padding(8.dp),
+                .padding(start = 8.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             CoverThumbnailBox(bitmap = data.coverBitmap, sizeDp = 52)
             Spacer(modifier = GlanceModifier.defaultWeight())
             PlayPauseButton(
                 isPlaying = data.isPlaying,
-                widthDp = 52,
-                heightDp = 48
+                widthDp = 54,
+                fillHeight = true,
+                cornerDp = 17,
+                iconSizeDp = 26
             )
-            Spacer(modifier = GlanceModifier.width(2.dp))
         }
     }
 
     @Composable
     private fun Wide4x1View(data: WidgetDisplayData) {
-        Column(
+        Row(
             modifier = GlanceModifier
                 .fillMaxSize()
-                .padding(horizontal = 12.dp, vertical = 5.dp),
+                .padding(start = 10.dp, end = 5.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = data.title,
-                maxLines = 1,
-                modifier = GlanceModifier.fillMaxWidth(),
-                style = TextStyle(
-                    color = TitleText,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            )
-            Spacer(modifier = GlanceModifier.height(3.dp))
-            Row(
-                modifier = GlanceModifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
+            Column(
+                modifier = GlanceModifier.defaultWeight()
             ) {
-                CoverThumbnailBox(bitmap = data.coverBitmap, sizeDp = 40, cornerDp = 12)
-                Spacer(modifier = GlanceModifier.width(10.dp))
-                Column(modifier = GlanceModifier.defaultWeight()) {
-                    Text(
-                        text = data.chapterLine,
-                        maxLines = 1,
-                        style = TextStyle(
-                            color = SubText,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium
-                        )
+                Text(
+                    text = data.title,
+                    maxLines = 1,
+                    modifier = GlanceModifier.fillMaxWidth(),
+                    style = TextStyle(
+                        color = TitleText,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
                     )
-                    Text(
-                        text = data.positionLineCompact,
-                        maxLines = 1,
-                        style = TextStyle(
-                            color = MutedText,
-                            fontSize = 11.sp
+                )
+                Spacer(modifier = GlanceModifier.height(3.dp))
+                Row(
+                    modifier = GlanceModifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CoverThumbnailBox(bitmap = data.coverBitmap, sizeDp = 42, cornerDp = 12)
+                    Spacer(modifier = GlanceModifier.width(9.dp))
+                    Column(modifier = GlanceModifier.defaultWeight()) {
+                        Text(
+                            text = data.chapterLine,
+                            maxLines = 1,
+                            style = TextStyle(
+                                color = SubText,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
                         )
+                        Text(
+                            text = data.positionLineCompact,
+                            maxLines = 1,
+                            style = TextStyle(
+                                color = MutedText,
+                                fontSize = 11.sp
+                            )
+                        )
+                    }
+                    Spacer(modifier = GlanceModifier.width(6.dp))
+                    SecondaryCommandButton(
+                        iconRes = R.drawable.ic_widget_replay,
+                        contentDesc = "Rewind ${data.skipBackSec}s",
+                        command = PlaybackService.CMD_SKIP_BACK,
+                        widthDp = 38,
+                        heightDp = 38,
+                        cornerDp = 12,
+                        iconSizeDp = 18
                     )
                 }
-                Spacer(modifier = GlanceModifier.width(8.dp))
-                SecondaryCommandButton(
-                    iconRes = R.drawable.ic_widget_replay,
-                    contentDesc = "Rewind ${data.skipBackSec}s",
-                    command = PlaybackService.CMD_SKIP_BACK,
-                    widthDp = 38,
-                    heightDp = 38,
-                    cornerDp = 12,
-                    iconSizeDp = 18
-                )
-                Spacer(modifier = GlanceModifier.width(6.dp))
-                PlayPauseButton(
-                    isPlaying = data.isPlaying,
-                    widthDp = 44,
-                    heightDp = 40,
-                    cornerDp = 14,
-                    iconSizeDp = 22
-                )
             }
+            Spacer(modifier = GlanceModifier.width(8.dp))
+            PlayPauseButton(
+                isPlaying = data.isPlaying,
+                widthDp = 54,
+                fillHeight = true,
+                cornerDp = 18,
+                iconSizeDp = 28
+            )
         }
     }
 
@@ -576,14 +582,18 @@ class AudiobookPlayerWidget : GlanceAppWidget() {
     private fun PlayPauseButton(
         isPlaying: Boolean,
         widthDp: Int,
-        heightDp: Int,
+        heightDp: Int = 42,
+        fillHeight: Boolean = false,
         cornerDp: Int = 16,
         iconSizeDp: Int = 24
     ) {
+        val sizeModifier = if (fillHeight) {
+            GlanceModifier.width(widthDp.dp).fillMaxHeight()
+        } else {
+            GlanceModifier.width(widthDp.dp).height(heightDp.dp)
+        }
         Box(
-            modifier = GlanceModifier
-                .width(widthDp.dp)
-                .height(heightDp.dp)
+            modifier = sizeModifier
                 .cornerRadius(cornerDp.dp)
                 .background(PlayBtnBg)
                 .clickable(
