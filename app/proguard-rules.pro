@@ -56,6 +56,16 @@
 -keep class com.goldcd.audiobookdrive.playback.PlaybackService { *; }
 -keep class com.goldcd.audiobookdrive.playback.CoverArtContentProvider { *; }
 
+# AndroidX EdgeToEdge & Window Insets:
+# Preserve EdgeToEdge.enable(...) and AndroidX backward-compatibility shims in their
+# original androidx.* packages so Google Play Console's static edge-to-edge analyzer
+# detects enableEdgeToEdge() and does not misattribute pre-API-35 fallback shims as app code.
+-keep class androidx.activity.EdgeToEdge** { *; }
+-keep class androidx.activity.SystemBarStyle** { *; }
+-keepnames class androidx.activity.** { *; }
+-keepnames class androidx.core.view.** { *; }
+-keepnames class androidx.compose.ui.window.** { *; }
+
 # OkHttp / Okio
 -dontwarn okhttp3.**
 -dontwarn okio.**
